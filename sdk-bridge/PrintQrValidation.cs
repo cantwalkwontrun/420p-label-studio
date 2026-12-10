@@ -7,7 +7,7 @@ internal static class PrintQrValidation
 {
     // Decode each object's own final raster. Reading the model's payload or a
     // freshly generated matrix cannot detect lost modules or obscuring objects.
-    internal static string? Check(ILabel<ILayoutManager> model, byte[] preview)
+    internal static string? Check(ILabel<ILayoutManager> model, byte[] preview, SKColor paper)
     {
         var codes = model.LayoutManager.LabelObjects.OfType<QRCodeObject>().ToArray();
         if (codes.Length == 0) return null;
@@ -26,13 +26,13 @@ internal static class PrintQrValidation
             // QR has at least 21 modules per side. A label object's height may
             // exceed its square symbol, so bound work by the shorter side.
             int size = Math.Min(right - left, bottom - top);
-            if (size < 21 || !Matches(bitmap, left, top, right, bottom, code.Data.Text))
+            if (size < 21 || !Matches(bitmap, left, top, right, bottom, code.Data.Text, paper))
                 return $"QR code '{code.Name}' cannot be read at printer resolution. Enlarge the code, shorten its contents or use wider tape.";
         }
         return null;
     }
 
-    private static bool Matches(SKBitmap bitmap, int left, int top, int right, int bottom, string payload)
+    private static bool Matches(SKBitmap bitmap, int left, int top, int right, int bottom, string payload, SKColor paper)
     {
         // Include actual surrounding tape so neighbouring ink and clipping
         // affect detection. Never invent a white border or repair missing dots.
@@ -43,7 +43,6 @@ internal static class PrintQrValidation
         if ((long)width * height > 1_000_000 || string.IsNullOrEmpty(payload)) return false;
         int scale = Math.Min(4, Math.Max(1, 1024 / Math.Max(width, height)));
         var pixels = new byte[width * scale * height * scale];
-        var paper = bitmap.GetPixel(0, 0);
         for (int y = 0; y < height; y++)
         {
             for (int x = 0; x < width; x++)

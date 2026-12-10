@@ -157,7 +157,7 @@ impl ContactBook {
         }
         Ok(Self { contacts, path, snapshot: Some(bytes), dirty: false })
     }
-    pub fn save(&mut self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<Option<String>, String> {
         if self.contacts.len() > MAX_CONTACTS { return Err("The contact list is too large.".into()); }
         for contact in &self.contacts { validate_contact(contact)?; }
         let contents = json!({"version":1,"contacts":self.contacts.iter().map(|c| json!({"name":c.name,"address":c.address})).collect::<Vec<_>>()});
@@ -167,8 +167,8 @@ impl ContactBook {
             let current = read_bounded(&self.path)?;
             if &current != previous { return Err("The contact file changed outside this app. Open it again before saving.".into()); }
         }
-        crate::project_io::write_checked(&self.path, &bytes, self.snapshot.as_deref(), |_| Ok(()))?;
-        self.snapshot = Some(bytes); self.dirty = false; Ok(())
+        let warning = crate::project_io::write_checked_with_warning(&self.path, &bytes, self.snapshot.as_deref(), |_| Ok(()))?;
+        self.snapshot = Some(bytes); self.dirty = false; Ok(warning)
     }
 }
 
@@ -315,7 +315,7 @@ impl DataTools {
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!self.draft_dirty && (book.dirty || book.snapshot.is_none()), egui::Button::new("Save contacts")).clicked() { self.contact_status = match book.save() { Ok(()) => "Contacts saved locally.".into(), Err(error) => error }; }
+                        if ui.add_enabled(!self.draft_dirty && (book.dirty || book.snapshot.is_none()), egui::Button::new("Save contacts")).clicked() { self.contact_status = match book.save() { Ok(Some(warning)) => warning, Ok(None) => "Contacts saved locally.".into(), Err(error) => error }; }
                         if ui.add_enabled(!self.draft_dirty && self.selected_contact.is_some(), egui::Button::new("Append selected address to label")).clicked() {
                             if let Some(contact) = self.selected_contact.and_then(|index| book.contacts.get(index)) { action = Some(DataAction::AppendText(contact.address.clone())); }
                         }

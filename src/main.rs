@@ -28,7 +28,7 @@ mod monochrome;
 enum PendingDocumentAction { New, Open(std::path::PathBuf), Exit, InstallUpdate }
 #[derive(Debug, PartialEq, Eq)]
 enum SaveState { Complete, Pending }
-struct DymoWrite { path: std::path::PathBuf, bytes: Vec<u8>, saved_key: Option<String>, continue_pending: bool }
+struct DymoWrite { path: std::path::PathBuf, bytes: Vec<u8>, saved_key: Option<String>, continue_pending: bool, warning: Option<String> }
 struct DymoExportInputs {
     frozen: Option<(std::sync::Arc<sdk::PrintSnapshot>, Vec<serde_json::Value>)>,
     template: String, text: String, image_path: String, native: Option<native_labels::NativeLabel>,
@@ -426,8 +426,8 @@ impl LabelApp {
         std::thread::spawn(move || {
             let result = (|| {
                 let bytes = input.render()?;
-                write_native_label(&path, &bytes, original.as_deref())?;
-                Ok(DymoWrite { path, bytes, saved_key, continue_pending })
+                let warning = write_native_label_with_warning(&path, &bytes, original.as_deref())?;
+                Ok(DymoWrite { path, bytes, saved_key, continue_pending, warning })
             })();
             let _ = send.send(result);
         });
@@ -456,10 +456,11 @@ impl LabelApp {
                     recents::record(&write.path); self.project_path = Some(write.path); self.saved_disk_snapshot = Some(write.bytes); self.saved_key = key;
                     let unchanged = self.saved_key == self.document_key();
                     self.file_status = if unchanged { "DYMO label saved." } else { "DYMO label saved. Newer edits are still unsaved." }.into();
-                    if unchanged && write.continue_pending {
+                    if unchanged && write.continue_pending && write.warning.is_none() {
                         if let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ctx); }
                     }
                 } else { self.file_status = "DYMO label exported.".into(); }
+                if let Some(warning) = write.warning { self.file_status = warning; }
             }
         }
     }
@@ -488,8 +489,9 @@ impl LabelApp {
     }
 
     fn save_label_command(&mut self, save_as: bool) {
+        self.file_status.clear();
         let result = if !save_as && self.project_path.is_some() { Some(self.save_label_current(false)) } else { self.choose_label_save(false) };
-        match result { Some(Ok(SaveState::Complete)) => { if let Some(path) = &self.project_path { recents::record(path); } self.file_status = "420P project saved.".into(); }, Some(Err(error)) => self.file_status = error, _ => {} }
+        match result { Some(Ok(SaveState::Complete)) => { if let Some(path) = &self.project_path { recents::record(path); } if self.file_status.is_empty() { self.file_status = "420P project saved.".into(); } }, Some(Err(error)) => self.file_status = error, _ => {} }
     }
 
     fn has_print_content(&self) -> bool {
@@ -722,7 +724,7 @@ impl LabelApp {
             Err(error) => { self.preview_key = None; self.preview_image = None; self.highres_design = None; self.preview_dimensions = None; self.printable_dimensions = None; self.printable_origin = None; self.preview_snapshot = None; self.preview_objects = None; self.all_layouts = None; self.empty_primary_text = None; self.pending_move = None; self.object_layouts.clear(); self.preview_status = error; self.preview_due = None; return; }
         };
         let image_key = format!("{:?}", (&self.image_path, self.black_and_white, self.threshold));
-        if image_key != self.design_image_key {
+        {
             self.design_image_key = image_key.clone();
             self.design_image = None;
             self.design_image_receiver = None;
@@ -793,7 +795,7 @@ impl LabelApp {
         if destination_contents(path)? != previous {
             return Err("The label file changed while preparing the save. Choose another file to avoid overwriting those changes.".into());
         }
-        project_io::write_checked(path, &bytes, previous.as_deref(), |_| Ok(()))?;
+        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, previous.as_deref(), |_| Ok(()))? { self.file_status = warning; }
         self.project_path = Some(path.to_owned());
         self.saved_disk_snapshot = Some(bytes);
         self.saved_key = self.document_key();
@@ -805,7 +807,7 @@ impl LabelApp {
         let current = project_io::read_label(path).map_err(|e| format!("Could not read the existing label: {e}"))?;
         if self.saved_disk_snapshot.as_ref() != Some(&current) { return Err("The label file changed outside this app. Use Save as to avoid overwriting those changes.".into()); }
         let bytes = self.project_bytes()?;
-        project_io::write_checked(path, &bytes, Some(&current), |_| Ok(()))?;
+        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, Some(&current), |_| Ok(()))? { self.file_status = warning; }
         self.saved_disk_snapshot = Some(bytes);
         self.saved_key = self.document_key();
         Ok(())
@@ -1296,10 +1298,10 @@ impl LabelApp {
                             let adjustments = preview.adjusted_objects;
                             let image = preview.image;
                             if image.width() > 0 && image.height() > 0 {
-                                let [r, g, b, a] = image.get_pixel(0, 0).0;
+                                let [r, g, b, a] = preview.paper.0;
                                 self.preview_paper = if a == 0 { Color32::WHITE } else { Color32::from_rgb(r, g, b) };
                             }
-                            self.preview_has_ink = sdk::image_has_ink(&image);
+                            self.preview_has_ink = sdk::image_has_ink(&image, preview.paper);
                             self.preview_print_issue = preview.print_issue;
                             let size = [image.width() as usize, image.height() as usize];
                             let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
@@ -1889,10 +1891,11 @@ impl LabelApp {
                     });
                 });
                 if save {
+                    self.file_status.clear();
                     let result = if self.project_path.is_some() { Some(self.save_label_current(true)) }
                         else { self.choose_label_save(true) };
                     match result {
-                        Some(Ok(SaveState::Complete)) => { if let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ui.ctx()); } }
+                        Some(Ok(SaveState::Complete)) => { if !self.file_status.starts_with("Saved, but ") { if let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ui.ctx()); } } }
                         Some(Err(error)) => self.file_status = error,
                         Some(Ok(SaveState::Pending)) | None => {}
                     }
@@ -2050,7 +2053,11 @@ fn startup_label_path(args: impl IntoIterator<Item=std::ffi::OsString>) -> Optio
 fn open_label_dialog() -> rfd::FileDialog { rfd::FileDialog::new().add_filter("Label files", &["420p", "dymo", "label"]).add_filter("420P projects", &["420p"]).add_filter("DYMO labels", &["dymo", "label"]) }
 
 fn write_native_label(path: &std::path::Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(), String> {
-    project_io::write_checked(path, bytes, previous, |staged| {
+    write_native_label_with_warning(path, bytes, previous).map(|_| ())
+}
+
+fn write_native_label_with_warning(path: &std::path::Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<Option<String>, String> {
+    project_io::write_checked_with_warning(path, bytes, previous, |staged| {
         let native = native_labels::read(staged)?;
         sdk::native_preview(native).map_err(|error| format!("Studio could not preview the saved DYMO label: {error}"))?;
         Ok(())
@@ -2304,7 +2311,7 @@ mod project_tests {
         let key = app.document_key(); app.text = "Newer edit".into();
         let path = std::path::PathBuf::from("synthetic.DYMO");
         app.pending_document_action = Some(PendingDocumentAction::Exit);
-        app.finish_dymo_write(Ok(DymoWrite { path: path.clone(), bytes: b"synthetic XML".to_vec(), saved_key: Some(key.clone()), continue_pending: true }), &egui::Context::default());
+        app.finish_dymo_write(Ok(DymoWrite { path: path.clone(), bytes: b"synthetic XML".to_vec(), saved_key: Some(key.clone()), continue_pending: true, warning: None }), &egui::Context::default());
         assert_eq!(app.project_path.as_ref(), Some(&path)); assert_eq!(app.saved_key, key);
         assert_ne!(app.document_key(), app.saved_key); assert!(app.file_status.contains("Newer edits")); assert!(!app.allow_close);
         assert!(matches!(app.pending_document_action, Some(PendingDocumentAction::Exit)));
@@ -2315,10 +2322,10 @@ mod project_tests {
     fn dymo_save_completion_continues_only_after_success_and_export_keeps_destination() {
         let mut app = LabelApp { text: "Save then close".into(), project_path: Some("project.420p".into()), ..Default::default() };
         let saved_key = app.saved_key.clone(); let ctx = egui::Context::default();
-        app.finish_dymo_write(Ok(DymoWrite { path: "copy.dymo".into(), bytes: vec![], saved_key: None, continue_pending: false }), &ctx);
+        app.finish_dymo_write(Ok(DymoWrite { path: "copy.dymo".into(), bytes: vec![], saved_key: None, continue_pending: false, warning: None }), &ctx);
         assert_eq!(app.project_path.as_deref(), Some(std::path::Path::new("project.420p"))); assert_eq!(app.saved_key, saved_key);
         app.pending_document_action = Some(PendingDocumentAction::Exit);
-        app.finish_dymo_write(Ok(DymoWrite { path: "saved.dymo".into(), bytes: b"synthetic XML".to_vec(), saved_key: Some(app.document_key()), continue_pending: true }), &ctx);
+        app.finish_dymo_write(Ok(DymoWrite { path: "saved.dymo".into(), bytes: b"synthetic XML".to_vec(), saved_key: Some(app.document_key()), continue_pending: true, warning: None }), &ctx);
         assert_eq!(app.saved_key, app.document_key()); assert!(app.allow_close); assert!(app.pending_document_action.is_none());
     }
     #[test]
@@ -2559,6 +2566,16 @@ mod project_tests {
         assert_ne!(previous, app.batch_key());
         assert!(app.batch_preview_key.is_none() && app.batch_preview_receiver.is_none());
         assert!(old_worker.send((previous, Err("old result".into()))).is_err());
+    }
+
+    #[test]
+    fn refreshing_an_unchanged_image_path_restarts_the_design_image_load() {
+        let mut app = LabelApp::default();
+        app.image_path = "synthetic-missing-image.png".into();
+        app.design_image_key = format!("{:?}", (&app.image_path, app.black_and_white, app.threshold));
+        assert!(app.design_image_receiver.is_none());
+        app.start_preview();
+        assert!(app.design_image_receiver.is_some());
     }
 
     #[test]

@@ -171,6 +171,17 @@ try
     }
     var label = DymoLabel.LabelSharedInstance;
     label.LoadLabelFromXML(doc.ToString(SaveOptions.DisableFormatting));
+    // Render an empty copy of the same tape to establish its background.
+    // The actual label may have ink in any corner or cover the whole tape.
+    var blankDocument = new XDocument(doc);
+    foreach (var container in blankDocument.Descendants("LabelObjects")) container.RemoveNodes();
+    var blankLabel = (label as DymoLabel ?? throw new InvalidOperationException("Cannot verify the tape background.")).GetNewLabelInstance();
+    if (ReferenceEquals(label, blankLabel)) throw new InvalidOperationException("Cannot verify the tape background independently.");
+    blankLabel.LoadLabelFromXML(blankDocument.ToString(SaveOptions.DisableFormatting));
+    using var blankRaster = SkiaSharp.SKBitmap.Decode(blankLabel.GetPreviewLabel())
+        ?? throw new InvalidOperationException("Cannot render the tape background.");
+    if (blankRaster.Width == 0 || blankRaster.Height == 0) throw new InvalidOperationException("The tape background is empty.");
+    var paper = blankRaster.GetPixel(0, 0);
     var objects = label.GetLabelObjects().ToList();
     string? emptyPrimaryText = null;
     if (request.Text != null)
@@ -237,7 +248,7 @@ try
     if (geometryField?.GetValue(label) is DYMO.LabelAPI.Interfaces.ILabel<DYMO.LabelAPI.Interfaces.ILayoutManager> geometry)
     {
         label.GetPreviewLabel();
-        printIssue = PrintQrValidation.Check(geometry, label.Preview);
+        printIssue = PrintQrValidation.Check(geometry, label.Preview, paper);
         var actualTapeWidthMm = (double)geometry.LabelSize.Height * 25.4;
         if (double.IsFinite(actualTapeWidthMm) && actualTapeWidthMm > 0 && Math.Abs(actualTapeWidthMm - request.Width) > 2.0)
             throw new InvalidOperationException($"Template tape geometry ({actualTapeWidthMm:F1} mm) does not match the selected {request.Width} mm tape. Choose a matching template.");
@@ -371,7 +382,7 @@ try
         var standardPreview = label.Preview;
         var designPreview = request.IncludeDesign ? HighResolutionPreview.TryRender(label, standardPreview) : null;
         if (designPreview is not null && ((long)standardPreview.Length + designPreview.Length) * 4 / 3 > 30_000_000) designPreview = null;
-        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, preview = Convert.ToBase64String(standardPreview), designPreview = designPreview is null ? null : Convert.ToBase64String(designPreview), lengthMm, canvasWidthMm, printableLengthMm, printableWidthMm, printableXmm, printableYmm, printIssue, objects = objects.Select(o => o.Type.ToString()).ToArray(), objectLayouts, allLayouts, manualAdjustedObjects, emptyPrimaryText }));
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, preview = Convert.ToBase64String(standardPreview), designPreview = designPreview is null ? null : Convert.ToBase64String(designPreview), paper = new int[] { paper.Red, paper.Green, paper.Blue, paper.Alpha }, lengthMm, canvasWidthMm, printableLengthMm, printableWidthMm, printableXmm, printableYmm, printIssue, objects = objects.Select(o => o.Type.ToString()).ToArray(), objectLayouts, allLayouts, manualAdjustedObjects, emptyPrimaryText }));
         return;
     }
     if (request.Copies is < 1 or > 100) throw new InvalidOperationException("Copies must be between 1 and 100");
@@ -379,8 +390,14 @@ try
     // alone cannot establish that a thresholded image produced a printable dot.
     using (var raster = SkiaSharp.SKBitmap.Decode(label.GetPreviewLabel()) ?? throw new InvalidOperationException("The print image is unavailable."))
     {
-        var paper = raster.GetPixel(0, 0);
-        if (!raster.Pixels.Any(pixel => pixel.Alpha != 0 && pixel != paper))
+        var hasInk = false;
+        for (int y = 0; y < raster.Height && !hasInk; y++)
+            for (int x = 0; x < raster.Width && !hasInk; x++)
+            {
+                var pixel = raster.GetPixel(x, y);
+                hasInk = pixel.Alpha != 0 && pixel != paper;
+            }
+        if (!hasInk)
             throw new InvalidOperationException("The preview contains no printable ink.");
     }
     if (!DevicePresence.Is420pPresent()) throw new InvalidOperationException("The 420P USB device is not connected");

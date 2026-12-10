@@ -72,6 +72,7 @@ fn read_device_status(bridge: PathBuf, request: serde_json::Value) -> Result<Dev
 
 pub struct Preview {
     pub image: image::RgbaImage,
+    pub paper: image::Rgba<u8>,
     pub print_issue: Option<String>,
     pub design_image: Option<image::RgbaImage>,
     pub dimensions_mm: Option<(f64, f64)>,
@@ -86,14 +87,14 @@ pub struct Preview {
     pub snapshot: std::sync::Arc<PrintSnapshot>,
 }
 
-pub fn image_has_ink(image: &image::RgbaImage) -> bool {
-    image.pixels().next().is_some_and(|paper| image.pixels().any(|pixel| pixel[3] != 0 && pixel != paper))
+pub fn image_has_ink(image: &image::RgbaImage, paper: image::Rgba<u8>) -> bool {
+    image.pixels().any(|pixel| pixel[3] != 0 && *pixel != paper)
 }
 
 impl Preview {
     pub fn check_printable(&self) -> Result<(), String> {
         if let Some(issue) = &self.print_issue { return Err(issue.clone()); }
-        if !image_has_ink(&self.image) { return Err("The preview contains no printable ink.".into()); }
+        if !image_has_ink(&self.image, self.paper) { return Err("The preview contains no printable ink.".into()); }
         Ok(())
     }
 }
@@ -235,7 +236,12 @@ fn preview_snapshot_with_bridge(bridge: PathBuf, snapshot: std::sync::Arc<PrintS
     let empty_primary_text = result["emptyPrimaryText"].as_str().map(str::to_owned);
     let threshold_image_blank = snapshot.threshold_image_blank;
     let print_issue = result["printIssue"].as_str().map(str::to_owned);
-    Ok(Preview { print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
+    let components = result["paper"].as_array().filter(|values| values.len() == 4).ok_or("Tape background missing from SDK response")?;
+    let mut paper = [0u8; 4];
+    for (target, value) in paper.iter_mut().zip(components) {
+        *target = value.as_u64().and_then(|number| u8::try_from(number).ok()).ok_or("Invalid tape background from SDK")?;
+    }
+    Ok(Preview { paper: image::Rgba(paper), print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
 }
 
 pub fn print_snapshot(snapshot: &PrintSnapshot, text: String, copies: u16, objects: Vec<serde_json::Value>) -> Result<(), String> {
@@ -320,6 +326,18 @@ pub(crate) fn prepare_image(path: &str, monochrome: bool, cutoff: u8) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ink_check_uses_tape_colour_even_at_the_first_pixel() {
+        let paper = image::Rgba([255, 230, 0, 255]);
+        let ink = image::Rgba([0, 0, 0, 255]);
+        let blank = image::RgbaImage::from_pixel(4, 4, paper);
+        let solid = image::RgbaImage::from_pixel(4, 4, ink);
+        let mut corner = blank.clone();
+        corner.put_pixel(0, 0, ink);
+        assert!(!image_has_ink(&blank, paper));
+        assert!(image_has_ink(&solid, paper));
+        assert!(image_has_ink(&corner, paper));
+    }
     #[test]
     fn device_status_clears_stale_details_and_rejects_invalid_values() {
         let mut value = serde_json::json!({"connected":true,"statusAvailable":true,"batteryPercent":72,"charging":true,"tapeWidthMm":9,"issues":[]});

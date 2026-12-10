@@ -56,6 +56,10 @@ fn matching_file(path: &Path, expected: &[u8]) -> io::Result<fs::File> {
 
 /// Check the staged file and replace only the revision the caller agreed to overwrite.
 pub fn write_checked(path: &Path, bytes: &[u8], previous: Option<&[u8]>, validate: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    write_checked_with_warning(path, bytes, previous, validate).map(|_| ())
+}
+
+pub fn write_checked_with_warning(path: &Path, bytes: &[u8], previous: Option<&[u8]>, validate: impl FnOnce(&Path) -> Result<(), String>) -> Result<Option<String>, String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     if path.file_name().is_none() { return Err("Choose a project file name.".into()); }
     if previous.is_some() {
@@ -81,7 +85,7 @@ pub fn write_checked(path: &Path, bytes: &[u8], previous: Option<&[u8]>, validat
         if let Err(error) = move_new(&replacement, path) {
             return Err(cleanup_error(format!("Could not create the project without overwriting an existing file: {error}"), &replacement, &staging));
         }
-        return fs::remove_dir(&staging).map_err(|e| format!("Project saved, but the empty temporary folder could not be removed ({}): {e}", staging.display()));
+        return Ok(fs::remove_dir(&staging).err().map(|e| format!("Saved, but the temporary folder could not be removed ({}): {e}", staging.display())));
     };
 
     let original_guard = matching_file(path, previous).map_err(|e| cleanup_error(
@@ -103,19 +107,19 @@ pub fn write_checked(path: &Path, bytes: &[u8], previous: Option<&[u8]>, validat
 
     // The path may have been replaced between opening it and ReplaceFileW.
     // Check the actual file that was displaced before deleting any recovery data.
-    verify_replacement(path, bytes, &backup, previous)?;
+    let warning = verify_replacement(path, bytes, &backup, previous)?;
     drop(original_guard);
-    fs::remove_dir(&staging).map_err(|e| format!("The project was saved and verified, but its empty temporary folder could not be removed ({}): {e}", staging.display()))?;
-    Ok(())
+    if warning.is_some() { return Ok(warning); }
+    Ok(fs::remove_dir(&staging).err().map(|e| format!("Saved, but the temporary folder could not be removed ({}): {e}", staging.display())))
 }
 
-fn verify_replacement(path: &Path, bytes: &[u8], backup: &Path, previous: &[u8]) -> Result<(), String> {
+fn verify_replacement(path: &Path, bytes: &[u8], backup: &Path, previous: &[u8]) -> Result<Option<String>, String> {
     let _displaced_guard = matching_file(backup, previous).map_err(|e| format!(
         "Concurrent save conflict: {e} The displaced file is kept at {}. The requested save went to {}. Check both files before retrying.",
         backup.display(), path.display()))?;
     let _saved_guard = matching_file(path, bytes).map_err(|e| format!(
         "Could not verify the saved project: {e} The previous version is retained at {}.", backup.display()))?;
-    fs::remove_file(backup).map_err(|e| format!("The project was saved and verified, but its temporary previous copy could not be removed ({}): {e}", backup.display()))
+    Ok(fs::remove_file(backup).err().map(|e| format!("Saved, but the temporary previous copy could not be removed ({}): {e}", backup.display())))
 }
 
 pub(crate) fn create_staging_dir(parent: &Path) -> Result<PathBuf, String> {
@@ -173,6 +177,24 @@ fn replace_existing(target: &Path, replacement: &Path, backup: &Path) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verified_save_reports_locked_backup_as_cleanup_warning() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = fixture();
+        let target = dir.join("label.420p");
+        let backup = dir.join("previous.420p");
+        fs::write(&target, b"new revision").unwrap();
+        fs::write(&backup, b"old revision").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&backup).unwrap();
+        let warning = verify_replacement(&target, b"new revision", &backup, b"old revision").unwrap().unwrap();
+        assert!(warning.contains("temporary previous copy"));
+        assert_eq!(fs::read(&target).unwrap(), b"new revision");
+        assert_eq!(fs::read(&backup).unwrap(), b"old revision");
+        drop(lock);
+        fs::remove_file(target).unwrap();
+        fs::remove_file(backup).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     fn fixture() -> PathBuf {
         let base = std::env::temp_dir();
         create_staging_dir(&base).expect("create isolated test folder")
