@@ -162,9 +162,8 @@ fn check_lock_guarded(root: &Path) -> Result<bool, String> {
         let created = v["created"].as_u64().filter(|c| *c != 0)?;
         Some(ProcessIdentity { pid, created })
     });
-    if let Some(identity) = identity {
-        if native::alive(identity)? { return Ok(true); }
-    }
+    if let Some(identity) = identity
+        && native::alive(identity)? { return Ok(true); }
     // Earlier releases could leave an empty lock before writing the owner.
     // Keep the plan and journal for normal startup recovery in every case.
     remove_file(&lock)?;
@@ -266,11 +265,9 @@ fn startup_with_recovery(launch_recovery: impl FnOnce(&Path, Plan) -> Result<(),
             || package::workspace(root.parent().ok_or("Invalid installation folder.")?)? != root
             || std::env::current_exe().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())? != root.join("updater.exe") { return Err("The update helper was launched from an unexpected location.".into()); }
         let result = apply(root);
-        if let Err(error) = result {
-            if let Ok(plan) = Plan::read(root) {
-                if failed_attempt(root, &plan).is_none() { record_failure(root, &plan, &error); }
-            }
-        }
+        if let Err(error) = result
+            && let Ok(plan) = Plan::read(root)
+                && failed_attempt(root, &plan).is_none() { record_failure(root, &plan, &error); }
         return Ok(Startup::Exit);
     }
     let install = package::install_directory()?;
@@ -328,7 +325,12 @@ fn startup_with_recovery(launch_recovery: impl FnOnce(&Path, Plan) -> Result<(),
             // A previous helper stopped mid-transaction. Recovery runs outside the
             // installed executable, after this process has released its file locks.
             let pending = root.join("pending-backup");
-            Journal::read(&pending)?;
+            let journal = Journal::read(&pending)?;
+            if pending.join("restore.complete").try_exists().map_err(|e| e.to_string())?
+                && verify_restored(&install, &journal).is_ok() {
+                retire_restored(&root);
+                return run(None, Some("The previous version was restored. Any locked cleanup files will be retried later.".into()));
+            }
             let mut plan = previous;
             if retry_nonce.as_ref() != Some(&plan.nonce) {
                 let problem = failed_attempt(&root, &plan).or_else(|| plan.recovery.then(|| "The previous recovery attempt was interrupted.".into()));
@@ -450,6 +452,7 @@ fn install_files(root: &Path, prepared: &Prepared) -> Result<(), String> {
     let payload = root.join("staging/payload");
     package::verify_files(&payload, &prepared.files)?;
     if root.join("pending-backup").exists() { return Err("An earlier update still needs recovery.".into()); }
+    package::remove_owned(root, "restored-backup")?;
     let mut journal = Journal { source_version: {
         let plan = Plan::read(root)?; plan.source_version
     }, records: Vec::new() };
@@ -523,17 +526,40 @@ fn restore_pending(root: &Path, install: &Path) -> Result<(), String> {
                 format!("Rollback needs attention. Recovery files remain in {}. {}: {error}", backup.display(), record.file.path))?;
         }
     }
-    package::remove_owned(root, "pending-backup")?;
+    verify_restored(install, &journal)?;
+    // Windows may deny renaming a directory with a locked descendant.
+    // Keep the entire journal and a completion marker in that case. Startup
+    // re-verifies all originals before deciding whether cleanup can be retried.
+    write_json(&backup.join("restore.complete"), &serde_json::json!({"schema":SCHEMA}))?;
+    retire_restored(root);
     let _ = package::remove_owned(root, "staging");
     Ok(())
+}
+
+fn verify_restored(install: &Path, journal: &Journal) -> Result<(), String> {
+    for record in &journal.records {
+        let target = package::checked_target(install, &record.file.path, true)?;
+        match &record.old {
+            Some((bytes, hash)) if fs::metadata(&target).map_err(|e| e.to_string())?.len() == *bytes
+                && package::hash_file(&target)? == *hash => {}
+            None if !target.try_exists().map_err(|e| e.to_string())? => {}
+            _ => return Err(format!("Could not verify restored file {}.", record.file.path)),
+        }
+    }
+    Ok(())
+}
+
+fn retire_restored(root: &Path) {
+    if fs::rename(root.join("pending-backup"), root.join("restored-backup")).is_ok() {
+        let _ = package::remove_owned(root, "restored-backup");
+    }
 }
 
 fn restore_record(install: &Path, backup: &Path, record: &Previous, apply: bool) -> Result<(), String> {
     let target = package::checked_target(install, &record.file.path, true)?;
     let saved = package::checked_target(backup, &record.file.path, true)?;
-    if let Some((bytes, hash)) = &record.old {
-        if target.exists() && fs::metadata(&target).map_err(|e| e.to_string())?.len() == *bytes && package::hash_file(&target)? == *hash { return Ok(()); }
-    }
+    if let Some((bytes, hash)) = &record.old
+        && target.exists() && fs::metadata(&target).map_err(|e| e.to_string())?.len() == *bytes && package::hash_file(&target)? == *hash { return Ok(()); }
     if saved.exists() {
         package::plain_file(&saved)?;
         let (bytes, hash) = record.old.as_ref().ok_or("Unexpected recovery file.")?;
@@ -604,6 +630,30 @@ mod tests {
         assert_eq!(fs::read(install.join("label.420p")).unwrap(), b"synthetic user work");
         restore_pending(&root, &install).unwrap(); original(&install);
         assert!(!install.join("sdk/additional.dll").exists()); assert!(!root.join("pending-backup").exists()); cleanup(install);
+    }
+    #[test] fn cleanup_lock_after_rollback_does_not_block_startup() {
+        let (install, root, prepared) = fixture();
+        install_files(&root, &prepared).unwrap();
+        let path = root.join("pending-backup/sdk/locked.tmp");
+        fs::write(&path, b"synthetic remainder").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        restore_pending(&root, &install).unwrap();
+        original(&install);
+        let pending = root.join("pending-backup");
+        clear_empty_intent(&root).unwrap();
+        if pending.exists() {
+            assert!(pending.join("restore.complete").is_file());
+            let journal = Journal::read(&pending).unwrap();
+            verify_restored(&install, &journal).unwrap();
+            fs::write(install.join(APP_EXE), b"unrelated change").unwrap();
+            assert!(verify_restored(&install, &journal).is_err());
+            fs::write(install.join(APP_EXE), b"previous application").unwrap();
+        }
+        drop(lock);
+        retire_restored(&root);
+        assert!(!pending.exists());
+        package::remove_owned(&root, "restored-backup").unwrap();
+        cleanup(install);
     }
     #[test] fn real_windows_file_lock_after_partial_install_restores_previous_files() {
         let (install, root, prepared) = fixture();

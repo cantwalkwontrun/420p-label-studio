@@ -143,7 +143,7 @@ pub fn plain_file(path: &Path) -> Result<(), String> {
 /// Only fixed, app-owned subdirectories are removable. Resolve the exact target
 /// before recursion, and reject reparse points throughout the tree.
 pub fn remove_owned(root: &Path, name: &str) -> Result<(), String> {
-    if !matches!(name, "staging" | "incoming" | "previous-stage" | "rollback" | "pending-backup") { return Err("Invalid update cleanup target.".into()); }
+    if !matches!(name, "staging" | "incoming" | "previous-stage" | "rollback" | "pending-backup" | "restored-backup") { return Err("Invalid update cleanup target.".into()); }
     if workspace(root.parent().ok_or("Invalid update folder.")?)? != root { return Err("Invalid update workspace.".into()); }
     let target = root.join(name);
     if !target.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
@@ -287,7 +287,7 @@ fn extract(archive: &Path, payload: &Path, cancel: &AtomicBool) -> Result<Vec<Fi
     cancelled(cancel)?;
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Invalid update ZIP: {e}"))?;
-    if zip.len() == 0 || zip.len() > MAX_FILES * 2 { return Err("The update ZIP contains too many entries.".into()); }
+    if zip.is_empty() || zip.len() > MAX_FILES * 2 { return Err("The update ZIP contains too many entries.".into()); }
     fs::create_dir(payload).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
     let mut seen = HashSet::new();

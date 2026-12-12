@@ -44,7 +44,7 @@ impl CsvTable {
 
     pub fn parse(bytes: &[u8], delimiter: u8) -> Result<Self, String> {
         if bytes.len() > MAX_FILE_BYTES { return Err("The CSV file is larger than 2 MiB.".into()); }
-        if ![b',', b';', b'\t'].contains(&delimiter) { return Err("Unsupported delimiter.".into()); }
+        if !b",;\t".contains(&delimiter) { return Err("Unsupported delimiter.".into()); }
         let input = std::str::from_utf8(bytes).map_err(|_| "The data file must be UTF-8 encoded.".to_owned())?.trim_start_matches('\u{feff}');
         if input.is_empty() { return Err("The data file is empty.".into()); }
         let mut chars = input.chars().peekable();
@@ -87,7 +87,7 @@ impl CsvTable {
     pub fn column_count(&self) -> usize { self.columns }
     pub fn row_count(&self, headings: bool) -> usize { self.rows.len().saturating_sub(usize::from(headings)) }
     pub fn column_name(&self, column: usize, headings: bool) -> String {
-        if headings { if let Some(name) = self.rows.first().and_then(|row| row.get(column)).filter(|name| !name.trim().is_empty()) { return name.clone(); } }
+        if headings && let Some(name) = self.rows.first().and_then(|row| row.get(column)).filter(|name| !name.trim().is_empty()) { return name.clone(); }
         format!("Column {}", column + 1)
     }
     pub fn row_text(&self, index: usize, headings: bool, selected: &[bool]) -> Result<String, String> {
@@ -157,6 +157,15 @@ impl ContactBook {
         }
         Ok(Self { contacts, path, snapshot: Some(bytes), dirty: false })
     }
+    fn save_copy(&mut self, path: PathBuf) -> Result<Option<String>, String> {
+        // Never overwrite a conflicting book. Adopt the copy only after success.
+        let mut copy = Self::new(path);
+        copy.contacts.clone_from(&self.contacts);
+        let warning = copy.save()?;
+        *self = copy;
+        Ok(warning)
+    }
+
     pub fn save(&mut self) -> Result<Option<String>, String> {
         if self.contacts.len() > MAX_CONTACTS { return Err("The contact list is too large.".into()); }
         for contact in &self.contacts { validate_contact(contact)?; }
@@ -191,15 +200,18 @@ pub struct DataTools {
     selected_contact: Option<usize>,
     edit_name: String,
     edit_address: String,
+    edit_generation: u64,
     draft_dirty: bool,
     contact_status: String,
 }
 impl Default for DataTools {
-    fn default() -> Self { Self { show_import: false, show_contacts: false, table: None, csv_delimiter: b',', csv_has_headings: true, csv_columns: Vec::new(), csv_row: 0, csv_batch_start: 1, csv_batch_end: 1, csv_status: String::new(), contacts: None, selected_contact: None, edit_name: String::new(), edit_address: String::new(), draft_dirty: false, contact_status: String::new() } }
+    fn default() -> Self { Self { show_import: false, show_contacts: false, table: None, csv_delimiter: b',', csv_has_headings: true, csv_columns: Vec::new(), csv_row: 0, csv_batch_start: 1, csv_batch_end: 1, csv_status: String::new(), contacts: None, selected_contact: None, edit_name: String::new(), edit_address: String::new(), edit_generation: 0, draft_dirty: false, contact_status: String::new() } }
 }
 
 impl DataTools {
     /// The parent should warn before exiting while this is true.
+    #[cfg(test)]
+    pub(crate) fn simulate_draft(&mut self) { self.draft_dirty = true; }
     pub fn has_unsaved_contacts(&self) -> bool { self.draft_dirty || self.contacts.as_ref().is_some_and(|book| book.dirty) }
     pub fn show(&mut self, ctx: &egui::Context) -> Option<DataAction> {
         let mut action = None;
@@ -218,14 +230,13 @@ impl DataTools {
                     self.table = None; self.csv_columns.clear(); self.csv_row = 0;
                     self.csv_status = "Choose the data file again to apply the new delimiter.".into();
                 }
-                if ui.button("Choose data file…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("CSV or TSV", &["csv", "tsv", "txt"]).pick_file() {
+                if ui.button("Choose data file…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("CSV or TSV", &["csv", "tsv", "txt"]).pick_file() {
                         match CsvTable::read(&path, self.csv_delimiter) {
                             Ok(table) => { self.csv_columns = vec![true; table.column_count()]; self.csv_row = 0; self.csv_batch_start = 1; self.csv_batch_end = table.row_count(self.csv_has_headings).clamp(1, MAX_BATCH_ROWS); self.csv_status = format!("Loaded {} rows.", table.row_count(self.csv_has_headings)); self.table = Some(table); }
                             Err(error) => { self.csv_status = error; self.table = None; }
                         }
                     }
-                }
                 ui.checkbox(&mut self.csv_has_headings, "First row contains column headings");
                 if let Some(table) = &self.table {
                     let count = table.row_count(self.csv_has_headings);
@@ -270,60 +281,71 @@ impl DataTools {
                 ui.label("Contacts stay in the local file you choose.");
                 let can_switch = !self.draft_dirty && self.contacts.as_ref().is_none_or(|book| !book.dirty);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(can_switch, egui::Button::new("Open contacts…")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).pick_file() {
-                            match ContactBook::open(path) { Ok(book) => { self.contacts = Some(book); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.draft_dirty = false; self.contact_status = "Contacts opened.".into(); }, Err(error) => self.contact_status = error }
+                    if ui.add_enabled(can_switch, egui::Button::new("Open contacts…")).clicked()
+                        && let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).pick_file() {
+                            match ContactBook::open(path) { Ok(book) => { self.contacts = Some(book); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Contacts opened.".into(); }, Err(error) => self.contact_status = error }
                         }
-                    }
-                    if ui.add_enabled(can_switch, egui::Button::new("New contacts file…")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).set_file_name("contacts.json").save_file() {
-                            self.contacts = Some(ContactBook::new(path)); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.draft_dirty = false; self.contact_status = "Choose a contact and save the new file.".into();
+                    if ui.add_enabled(can_switch, egui::Button::new("New contacts file…")).clicked()
+                        && let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).set_file_name("contacts.json").save_file() {
+                            if path.try_exists().unwrap_or(true) {
+                                self.contact_status = "Choose a new filename, or use Open contacts to edit an existing book.".into();
+                                return;
+                            }
+                            self.contacts = Some(ContactBook::new(path)); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Choose a contact and save the new file.".into();
                         }
-                    }
                 });
                 if let Some(book) = &mut self.contacts {
                     ui.label(book.path.file_name().and_then(|n| n.to_str()).unwrap_or("Contacts file")).on_hover_text(book.path.to_string_lossy());
                     if book.dirty || self.draft_dirty { ui.label(RichText::new("Unsaved contact changes").strong()); }
                     egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
                         for (index, contact) in book.contacts.iter().enumerate() {
-                            if ui.add_enabled(!self.draft_dirty || self.selected_contact == Some(index), egui::Button::selectable(self.selected_contact == Some(index), &contact.name)).clicked() { self.selected_contact = Some(index); self.edit_name = contact.name.clone(); self.edit_address = contact.address.clone(); self.draft_dirty = false; }
+                            if ui.add_enabled(!self.draft_dirty && self.selected_contact != Some(index), egui::Button::selectable(self.selected_contact == Some(index), &contact.name)).clicked() { self.selected_contact = Some(index); self.edit_name = contact.name.clone(); self.edit_address = contact.address.clone(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; }
                         }
                     });
-                    ui.label("Name"); self.draft_dirty |= ui.add(egui::TextEdit::singleline(&mut self.edit_name).char_limit(120)).changed();
-                    ui.label("Address"); self.draft_dirty |= ui.add(egui::TextEdit::multiline(&mut self.edit_address).desired_rows(3).char_limit(MAX_LABEL_CHARS)).changed();
+                    let editor = egui::Id::new(("contact", &book.path, self.edit_generation, self.selected_contact));
+                    ui.label("Name"); self.draft_dirty |= ui.add(egui::TextEdit::singleline(&mut self.edit_name).id(editor.with("name")).char_limit(120)).changed();
+                    ui.label("Address"); self.draft_dirty |= ui.add(egui::TextEdit::multiline(&mut self.edit_address).id(editor.with("address")).desired_rows(3).char_limit(MAX_LABEL_CHARS)).changed();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Add contact").clicked() {
                             let contact = Contact { name: self.edit_name.clone(), address: self.edit_address.clone() };
                             match validate_contact(&contact) {
-                                Ok(()) if book.contacts.len() < MAX_CONTACTS => { book.contacts.push(contact); self.selected_contact = Some(book.contacts.len() - 1); book.dirty = true; self.draft_dirty = false; self.contact_status = "Contact added; save the file to keep it.".into(); }
+                                Ok(()) if book.contacts.len() < MAX_CONTACTS => { book.contacts.push(contact); self.selected_contact = Some(book.contacts.len() - 1); book.dirty = true; self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Contact added; save the file to keep it.".into(); }
                                 Ok(()) => self.contact_status = "The contact list is full.".into(), Err(error) => self.contact_status = error,
                             }
                         }
                         let selected = self.selected_contact.filter(|index| *index < book.contacts.len());
                         if ui.add_enabled(selected.is_some(), egui::Button::new("Update selected")).clicked() {
                             let contact = Contact { name: self.edit_name.clone(), address: self.edit_address.clone() };
-                            match validate_contact(&contact) { Ok(()) => { book.contacts[selected.unwrap()] = contact; book.dirty = true; self.draft_dirty = false; self.contact_status = "Contact updated; save the file to keep it.".into(); }, Err(error) => self.contact_status = error }
+                            match validate_contact(&contact) { Ok(()) => { book.contacts[selected.unwrap()] = contact; book.dirty = true; self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Contact updated; save the file to keep it.".into(); }, Err(error) => self.contact_status = error }
                         }
-                        if ui.add_enabled(selected.is_some() && !self.draft_dirty, egui::Button::new("Remove selected")).clicked() { book.contacts.remove(selected.unwrap()); self.selected_contact = None; book.dirty = true; self.edit_name.clear(); self.edit_address.clear(); self.contact_status = "Contact removed; save the file to keep the change.".into(); }
+                        if ui.add_enabled(selected.is_some() && !self.draft_dirty, egui::Button::new("Remove selected")).clicked() { book.contacts.remove(selected.unwrap()); self.edit_generation = self.edit_generation.wrapping_add(1); self.selected_contact = None; book.dirty = true; self.edit_name.clear(); self.edit_address.clear(); self.contact_status = "Contact removed; save the file to keep the change.".into(); }
                     });
                     if self.draft_dirty {
                         ui.label("Add or update the contact before switching entries.");
                         if ui.button("Discard contact draft").clicked() {
                             if let Some(contact) = self.selected_contact.and_then(|index| book.contacts.get(index)) { self.edit_name = contact.name.clone(); self.edit_address = contact.address.clone(); }
                             else { self.edit_name.clear(); self.edit_address.clear(); }
-                            self.draft_dirty = false;
+                            self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false;
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(!self.draft_dirty && (book.dirty || book.snapshot.is_none()), egui::Button::new("Save contacts")).clicked() { self.contact_status = match book.save() { Ok(Some(warning)) => warning, Ok(None) => "Contacts saved locally.".into(), Err(error) => error }; }
-                        if ui.add_enabled(!self.draft_dirty && self.selected_contact.is_some(), egui::Button::new("Append selected address to label")).clicked() {
-                            if let Some(contact) = self.selected_contact.and_then(|index| book.contacts.get(index)) { action = Some(DataAction::AppendText(contact.address.clone())); }
+                        if ui.add_enabled(!self.draft_dirty, egui::Button::new("Save contacts as…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"])
+                                .set_file_name("contacts-copy.json").save_file() {
+                            self.contact_status = match book.save_copy(path) {
+                                Ok(Some(warning)) => warning,
+                                Ok(None) => "Contacts saved. You are editing the new copy.".into(),
+                                Err(error) => format!("Choose an unused filename. {error}"),
+                            };
                         }
+                        if ui.add_enabled(!self.draft_dirty && self.selected_contact.is_some(), egui::Button::new("Append selected address to label")).clicked()
+                            && let Some(contact) = self.selected_contact.and_then(|index| book.contacts.get(index)) { action = Some(DataAction::AppendText(contact.address.clone())); }
                     });
                     if book.dirty && ui.button("Discard unsaved contact changes").clicked() {
                         let result = if book.snapshot.is_some() { ContactBook::open(book.path.clone()) } else { Ok(ContactBook::new(book.path.clone())) };
                         match result {
-                            Ok(restored) => { *book = restored; self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.draft_dirty = false; self.contact_status = "Unsaved contact changes discarded.".into(); }
+                            Ok(restored) => { *book = restored; self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Unsaved contact changes discarded.".into(); }
                             Err(error) => self.contact_status = error,
                         }
                     }
@@ -339,6 +361,40 @@ impl DataTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contacts_do_not_inherit_undo_history_after_removal() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let path = PathBuf::from("synthetic.json");
+        let mut book = ContactBook::new(path.clone());
+        for name in ["First", "Second"] {
+            book.contacts.push(Contact { name: name.into(), address: format!("{name} address") });
+        }
+        let ctx = Context::default();
+        let mut tools = DataTools { show_contacts: true, contacts: Some(book), ..Default::default() };
+        let frame = |tools: &mut DataTools, events| {
+            let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| { tools.show(ui.ctx()); });
+            output.textures_delta.clear();
+        };
+        for generation in [1_u64, 2] {
+            if generation == 2 { tools.contacts.as_mut().unwrap().contacts.remove(0); }
+            let current = &tools.contacts.as_ref().unwrap().contacts[0];
+            tools.selected_contact = Some(0);
+            tools.edit_generation = generation;
+            tools.edit_name.clone_from(&current.name);
+            tools.edit_address.clone_from(&current.address);
+            frame(&mut tools, vec![]);
+            let id = egui::Id::new(("contact", &path, generation, Some(0_usize))).with("address");
+            ctx.memory_mut(|m| m.request_focus(id));
+            frame(&mut tools, vec![]);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+            if generation == 2 {
+                frame(&mut tools, vec![Event::Key { key: Key::Z, physical_key: None, pressed: true,
+                    repeat: false, modifiers: Modifiers { ctrl: true, command: true, ..Default::default() } }]);
+                assert_eq!(tools.edit_address, "Second address");
+            }
+        }
+    }
+
     #[test] fn csv_parses_bom_quotes_commas_and_embedded_newlines() {
         let csv = CsvTable::parse("\u{feff}Name,Address\r\n\"A, B\",\"First\nSecond\"\r\n".as_bytes(), b',').unwrap();
         assert_eq!(csv.column_count(), 2); assert_eq!(csv.row_count(true), 1); assert_eq!(csv.column_name(0, true), "Name");
@@ -372,7 +428,15 @@ mod tests {
         let mut book = ContactBook::new(path.clone()); book.contacts.push(Contact { name: "Example".into(), address: "Synthetic address".into() }); book.dirty = true; book.save().unwrap();
         let mut opened = ContactBook::open(path.clone()).unwrap(); assert_eq!(opened.contacts, book.contacts);
         fs::write(&path, "external change").unwrap(); opened.dirty = true;
-        assert!(opened.save().unwrap_err().contains("changed outside")); assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+        assert!(opened.save().unwrap_err().contains("changed outside"));
+        assert!(opened.save_copy(path.clone()).is_err());
+        assert!(opened.dirty);
+        let copy = dir.join("recovered.json");
+        opened.save_copy(copy.clone()).unwrap();
+        assert_eq!(ContactBook::open(copy.clone()).unwrap().contacts, book.contacts);
+        assert!(!opened.dirty);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+        fs::remove_file(copy).unwrap();
         fs::remove_file(path).unwrap(); fs::remove_dir(dir).unwrap();
     }
     #[test] fn contact_import_rejects_unknown_data_instead_of_overwriting_it() {

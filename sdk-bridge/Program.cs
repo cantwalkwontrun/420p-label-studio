@@ -9,7 +9,7 @@ using DymoSDK.Interfaces;
 // One JSON request on stdin and one JSON result on stdout. All label contents stay local.
 try
 {
-    var request = JsonSerializer.Deserialize<Request>(Console.In.ReadToEnd(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? throw new InvalidOperationException("Missing request");
+    var request = JsonSerializer.Deserialize<Request>(Console.OpenStandardInput(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? throw new InvalidOperationException("Missing request");
     if (request.Action == "fonts")
     {
         var fonts = System.Windows.Media.Fonts.SystemFontFamilies.Select(f => f.Source).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -182,6 +182,12 @@ try
         ?? throw new InvalidOperationException("Cannot render the tape background.");
     if (blankRaster.Width == 0 || blankRaster.Height == 0) throw new InvalidOperationException("The tape background is empty.");
     var paper = blankRaster.GetPixel(0, 0);
+    // Transparent stock is drawn as a checkerboard. Learn its whole palette
+    // from the empty label, never from corners of the user's artwork.
+    var background = new HashSet<SkiaSharp.SKColor> { paper };
+    for (int y = 0; y < blankRaster.Height; ++y)
+        for (int x = 0; x < blankRaster.Width; ++x)
+            background.Add(blankRaster.GetPixel(x, y));
     var objects = label.GetLabelObjects().ToList();
     string? emptyPrimaryText = null;
     if (request.Text != null)
@@ -245,16 +251,45 @@ try
     // a clearly wrong internal height whenever the SDK exposes it.
     var geometryField = typeof(DymoLabel).GetField("_instanceLabel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
     string? printIssue = null;
+    var counterMarks = new Dictionary<string, string>();
+    using var raster = SkiaSharp.SKBitmap.Decode(label.GetPreviewLabel())
+        ?? throw new InvalidOperationException("The print image is unavailable.");
+    // The SDK represents unprinted pixels in imported artwork as white on
+    // black-ink tape. On WHITE/BLACK tape those pixels can be real ink.
+    bool whiteInk = name.Contains(" WHITE/", StringComparison.OrdinalIgnoreCase);
+    bool HasInk()
+    {
+        for (int y = 0; y < raster.Height; ++y)
+            for (int x = 0; x < raster.Width; ++x)
+            {
+                var pixel = raster.GetPixel(x, y);
+                if (pixel.Alpha != 0 && (whiteInk || pixel != SkiaSharp.SKColors.White) && !background.Contains(pixel)) return true;
+            }
+        return false;
+    }
+    var hasInk = HasInk();
+    IReadOnlyList<LayoutResolved>? allLayouts = null;
+    try { allLayouts = InteractiveLayout.Snapshot(label); }
+    catch (Exception) when (!request.NativeTemplate && request.Layout is null) { /* optional for plain editor templates */ }
+    if (request.NativeTemplate && allLayouts != null)
+    {
+        var blanks = doc.Descendants("TextObject")
+            .Where(o => o.Descendants("Text").All(t => string.IsNullOrWhiteSpace(t.Value)))
+            .Select(o => o.Element("Name")?.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (request.Text != null) blanks.Remove(editableTextObjects.FirstOrDefault()?.Element("Name")?.Value);
+        blanks.Add(emptyPrimaryText);
+        var invalid = allLayouts.FirstOrDefault(row => (!row.InCanvas || !row.IsValid) && !blanks.Contains(row.Name));
+        if (invalid != null) printIssue = $"'{invalid.Name}' is outside the printable canvas or cannot be rendered. Check its position and size.";
+    }
     if (geometryField?.GetValue(label) is DYMO.LabelAPI.Interfaces.ILabel<DYMO.LabelAPI.Interfaces.ILayoutManager> geometry)
     {
-        label.GetPreviewLabel();
-        printIssue = PrintQrValidation.Check(geometry, label.Preview, paper);
+        printIssue ??= PrintQrValidation.Check(geometry, raster, paper, counterMarks);
         var actualTapeWidthMm = (double)geometry.LabelSize.Height * 25.4;
         if (double.IsFinite(actualTapeWidthMm) && actualTapeWidthMm > 0 && Math.Abs(actualTapeWidthMm - request.Width) > 2.0)
             throw new InvalidOperationException($"Template tape geometry ({actualTapeWidthMm:F1} mm) does not match the selected {request.Width} mm tape. Choose a matching template.");
     }
-    else if (doc.Descendants("QRCodeObject").Any() || featureObjects.Any(o => string.Equals(o.Kind, "qr", StringComparison.OrdinalIgnoreCase)))
-        printIssue = "The printer-resolution QR geometry is unavailable.";
+    else if (doc.Descendants("QRCodeObject").Any() || doc.Descendants("BarcodeObject").Any() || featureObjects.Any(o => o.Kind.ToLowerInvariant() is "qr" or "barcode" or "counter"))
+        printIssue = "The printer-resolution code geometry is unavailable.";
     if (printIssue is not null && request.Action is "print" or "export")
         throw new InvalidOperationException(printIssue);
     if (request.Action == "export")
@@ -375,31 +410,16 @@ try
             }
         }
         catch (Exception) { /* The preview remains usable if SDK internals change. */ }
-        IReadOnlyList<LayoutResolved>? allLayouts = null;
-        try { allLayouts = InteractiveLayout.Snapshot(label); } catch (Exception) { /* Optional for existing labels; manual layout remains unavailable. */ }
         if (allLayouts is not null && originalNativeLayout is not null)
             allLayouts = allLayouts.Select(row => row with { NativeBounds = originalNativeLayout.GetValueOrDefault(row.Name) }).ToArray();
         var standardPreview = label.Preview;
         var designPreview = request.IncludeDesign ? HighResolutionPreview.TryRender(label, standardPreview) : null;
         if (designPreview is not null && ((long)standardPreview.Length + designPreview.Length) * 4 / 3 > 30_000_000) designPreview = null;
-        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, preview = Convert.ToBase64String(standardPreview), designPreview = designPreview is null ? null : Convert.ToBase64String(designPreview), paper = new int[] { paper.Red, paper.Green, paper.Blue, paper.Alpha }, lengthMm, canvasWidthMm, printableLengthMm, printableWidthMm, printableXmm, printableYmm, printIssue, objects = objects.Select(o => o.Type.ToString()).ToArray(), objectLayouts, allLayouts, manualAdjustedObjects, emptyPrimaryText }));
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, preview = Convert.ToBase64String(standardPreview), designPreview = designPreview is null ? null : Convert.ToBase64String(designPreview), paper = new int[] { paper.Red, paper.Green, paper.Blue, paper.Alpha }, lengthMm, canvasWidthMm, printableLengthMm, printableWidthMm, printableXmm, printableYmm, hasInk, counterMarks, printIssue, objects = objects.Select(o => o.Type.ToString()).ToArray(), objectLayouts, allLayouts, manualAdjustedObjects, emptyPrimaryText }));
         return;
     }
     if (request.Copies is < 1 or > 100) throw new InvalidOperationException("Copies must be between 1 and 100");
-    // Recheck final rendered ink here as well as in the editor. An image path
-    // alone cannot establish that a thresholded image produced a printable dot.
-    using (var raster = SkiaSharp.SKBitmap.Decode(label.GetPreviewLabel()) ?? throw new InvalidOperationException("The print image is unavailable."))
-    {
-        var hasInk = false;
-        for (int y = 0; y < raster.Height && !hasInk; y++)
-            for (int x = 0; x < raster.Width && !hasInk; x++)
-            {
-                var pixel = raster.GetPixel(x, y);
-                hasInk = pixel.Alpha != 0 && pixel != paper;
-            }
-        if (!hasInk)
-            throw new InvalidOperationException("The preview contains no printable ink.");
-    }
+    if (!hasInk) throw new InvalidOperationException("The preview contains no printable ink.");
     if (!DevicePresence.Is420pPresent()) throw new InvalidOperationException("The 420P USB device is not connected");
     var printer = DymoPrinter.Instance.GetPrinters().FirstOrDefault(p => p.Name == "DYMO LabelManager 420P" && p.IsConnected) ?? throw new InvalidOperationException("The DYMO LabelManager 420P is not connected");
     var currentStatus = DeviceStatus.ReadConnected();

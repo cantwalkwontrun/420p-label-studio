@@ -147,6 +147,15 @@ fn snap_axis(position: f64, extent: f64, limit: f64, others: impl Iterator<Item=
     match best { Some((_, candidate, anchor)) => (candidate, Some(anchor)), None => (position, None) }
 }
 
+pub struct Scene<'a> {
+    pub surface: Surface,
+    pub objects: &'a [Object],
+    pub selected: &'a [String],
+    pub locked: bool,
+    pub guides: &'a crate::guides::Guides,
+    pub image: Option<(Rect, egui::TextureId, Color32)>,
+}
+
 impl CanvasInteraction {
     pub fn cancel(&mut self) { self.drag = None; }
     pub fn is_dragging(&self) -> bool { self.drag.is_some() }
@@ -154,47 +163,50 @@ impl CanvasInteraction {
     /// Draw selection outlines and alignment guides over the already-painted
     /// preview. `response` must use `Sense::click_and_drag()` over the label;
     /// clipping is taken from the current scrolling UI and printable bounds.
-    pub fn show(&mut self, ui: &egui::Ui, response: &Response, surface: Surface, objects: &[Object], selected: &[String], locked: bool, guides: &crate::guides::Guides, image: Option<(Rect, egui::TextureId, Color32)>) -> CanvasAction {
+    pub fn show(&mut self, ui: &egui::Ui, response: &Response, scene: Scene<'_>) -> CanvasAction {
+        let Scene { surface, objects, selected, locked, guides, image } = scene;
         let mut action = CanvasAction::default();
         if !surface.valid() { self.cancel(); return action; }
         if locked { self.cancel(); }
         if self.drag.as_ref().is_some_and(|drag| drag.surface.rect != surface.rect || drag.surface.width_mm != surface.width_mm || drag.surface.height_mm != surface.height_mm) { self.cancel(); }
-        if response.drag_started_by(egui::PointerButton::Primary) && !locked {
-            if let Some(origin) = ui.input(|input| input.pointer.press_origin()) {
-                if let Some(object) = topmost_at(objects, surface, origin) {
+        if response.drag_started_by(egui::PointerButton::Primary) && !locked
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+                && let Some(object) = topmost_at(objects, surface, origin) {
                     action.select = Some(object.name.clone());
                     self.drag = Some(Drag { object: object.clone(), surface, pointer_origin: origin, current: (object.x, object.y), guide_x: None, guide_y: None });
                 }
-            }
-        }
-        if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some(point) = response.interact_pointer_pos() { if let Some(object) = topmost_at(objects, surface, point) { action.select = Some(object.name.clone()); } }
-        }
-        if let Some(drag) = &mut self.drag {
-            if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+        if response.clicked_by(egui::PointerButton::Primary)
+            && let Some(point) = response.interact_pointer_pos() && let Some(object) = topmost_at(objects, surface, point) { action.select = Some(object.name.clone()); }
+        if let Some(drag) = &mut self.drag
+            && let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
                 let (dx, dy) = surface.delta_mm(pointer - drag.pointer_origin);
                 let tol_x = surface.width_mm * 5.0 / f64::from(surface.rect.width());
                 let tol_y = surface.height_mm * 5.0 / f64::from(surface.rect.height());
                 let (x, gx) = if guides.snapping_enabled() { snap_axis(drag.object.x + dx, drag.object.width, surface.width_mm, objects.iter().filter(|o| o.name != drag.object.name).map(|o| (o.x, o.width)), tol_x) } else { ((drag.object.x + dx).clamp(0.0, (surface.width_mm - drag.object.width).max(0.0)), None) };
                 let (y, gy) = if guides.snapping_enabled() { snap_axis(drag.object.y + dy, drag.object.height, surface.height_mm, objects.iter().filter(|o| o.name != drag.object.name).map(|o| (o.y, o.height)), tol_y) } else { ((drag.object.y + dy).clamp(0.0, (surface.height_mm - drag.object.height).max(0.0)), None) };
-                let (final_x, final_y) = guides.snap_position(x, y, drag.object.width, drag.object.height, surface.width_mm, surface.height_mm, tol_x, tol_y);
+                let (final_x, final_y) = guides.snap_position((x, y), (drag.object.width, drag.object.height), (surface.width_mm, surface.height_mm), (tol_x, tol_y));
                 drag.current = (final_x, final_y);
                 drag.guide_x = if (final_x - x).abs() < 1e-8 { gx } else { None };
                 drag.guide_y = if (final_y - y).abs() < 1e-8 { gy } else { None };
             }
-        }
         if let (Some(drag), Some((rect, texture, paper))) = (&self.drag, image) {
             paint_move(ui, surface, rect, texture, paper, &MoveVisual { object: drag.object.clone(), x: drag.current.0, y: drag.current.1 }, objects);
         }
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(surface.rect));
-        if guides.is_visible() {
+        // Keep the design unobstructed at rest. User-defined guides are
+        // drawn independently and remain visible when guides are enabled.
+        if guides.is_visible() && self.drag.is_some() {
             let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 150, 210, 120));
             painter.line_segment([egui::pos2(surface.rect.center().x, surface.rect.top()), egui::pos2(surface.rect.center().x, surface.rect.bottom())], stroke);
             painter.line_segment([egui::pos2(surface.rect.left(), surface.rect.center().y), egui::pos2(surface.rect.right(), surface.rect.center().y)], stroke);
         }
+        let hovered = response.hover_pos().and_then(|pos| topmost_at(objects, surface, pos));
+        if !locked && hovered.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
+        if self.drag.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
         for object in objects {
             let is_dragged = self.drag.as_ref().is_some_and(|drag| drag.object.name == object.name);
             let chosen = selected.iter().any(|name| name == &object.name) || action.select.as_ref() == Some(&object.name) || is_dragged;
+            if !chosen && hovered.is_none_or(|hit| hit.name != object.name) { continue; }
             let colour = if chosen { Color32::from_rgb(30, 115, 235) } else { Color32::from_rgba_unmultiplied(45, 80, 110, 100) };
             let rect = surface.object_rect(object);
             painter.rect_stroke(rect, 0.0, Stroke::new(if chosen { 1.5 } else { 1.0 }, colour), StrokeKind::Inside);
@@ -208,11 +220,9 @@ impl CanvasInteraction {
             if let Some(x) = drag.guide_x { let x = surface.x(x); painter.line_segment([egui::pos2(x, surface.rect.top()), egui::pos2(x, surface.rect.bottom())], stroke); }
             if let Some(y) = drag.guide_y { let y = surface.y(y); painter.line_segment([egui::pos2(surface.rect.left(), y), egui::pos2(surface.rect.right(), y)], stroke); }
         }
-        if response.drag_stopped_by(egui::PointerButton::Primary) {
-            if let Some(drag) = self.drag.take() {
-                if (drag.current.0 - drag.object.x).abs() > 1e-5 || (drag.current.1 - drag.object.y).abs() > 1e-5 { action.move_to = Some((drag.object.name, drag.current.0, drag.current.1)); }
-            }
-        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(drag) = self.drag.take()
+                && ((drag.current.0 - drag.object.x).abs() > 1e-5 || (drag.current.1 - drag.object.y).abs() > 1e-5) { action.move_to = Some((drag.object.name, drag.current.0, drag.current.1)); }
         action
     }
 }
@@ -267,7 +277,7 @@ mod tests {
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(400.0, 100.0), egui::Sense::click_and_drag());
                 origin = rect.min;
                 let surface = Surface { rect, width_mm: 40.0, height_mm: 10.0 };
-                action = interaction.show(ui, &response, surface, &objects, &[], false, &guides, None);
+                action = interaction.show(ui, &response, Scene { surface, objects: &objects, selected: &[], locked: false, guides: &guides, image: None });
             });
             action
         };
@@ -280,7 +290,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(400.0, 100.0), egui::Sense::click_and_drag());
-                action = interaction.show(ui, &response, Surface { rect, width_mm: 40.0, height_mm: 10.0 }, &objects, &[], false, &guides, None);
+                action = interaction.show(ui, &response, Scene { surface: Surface { rect, width_mm: 40.0, height_mm: 10.0 }, objects: &objects, selected: &[], locked: false, guides: &guides, image: None });
             });
             action
         };

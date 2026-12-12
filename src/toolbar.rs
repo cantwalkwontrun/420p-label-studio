@@ -105,7 +105,7 @@ fn unsupported(ui: &mut egui::Ui, label: &str, why: &str) {
 /// Draw the six DYMO-style top menus and return the selected command, if any.
 pub fn menu_bar(ui: &mut egui::Ui, state: &ToolbarState) -> Option<Action> {
     let mut action = None;
-    ui.horizontal_wrapped(|ui| {
+    egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
             command(ui, "New                 Ctrl+N", true, "", Action::New, &mut action);
             command(ui, "Open…               Ctrl+O", true, "", Action::Open, &mut action);
@@ -213,10 +213,10 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &ToolbarState) -> Option<Action> {
 }
 
 #[derive(Clone, Copy)]
-enum Glyph { Text, Address, Image, Shape, Line, Barcode, Qr, Date, Counter, More }
+enum Glyph { Text, Address, Image, Shape, Line, Barcode, Qr, Date, Counter }
 
-fn draw_glyph(ui: &egui::Ui, rect: Rect, glyph: Glyph, enabled: bool) {
-    let colour = if enabled { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+fn draw_glyph(ui: &egui::Ui, rect: Rect, glyph: Glyph, hovered: bool) {
+    let colour = if hovered { ui.visuals().hyperlink_color } else { ui.visuals().text_color() };
     let stroke = Stroke::new(1.6, colour);
     let p = ui.painter();
     let c = rect.center();
@@ -247,7 +247,6 @@ fn draw_glyph(ui: &egui::Ui, rect: Rect, glyph: Glyph, enabled: bool) {
         }
         Glyph::Date => { p.circle_stroke(c, 10.0, stroke); line(c, point(0.0, -6.0)); line(c, point(5.0, 2.0)); }
         Glyph::Counter => { p.text(c, egui::Align2::CENTER_CENTER, "#", egui::FontId::proportional(22.0), colour); }
-        Glyph::More => { for x in [-6.0, 0.0, 6.0] { p.circle_filled(point(x, 0.0), 1.8, colour); } }
     }
 }
 
@@ -255,25 +254,24 @@ fn draw_glyph(ui: &egui::Ui, rect: Rect, glyph: Glyph, enabled: bool) {
 pub fn object_rail(ui: &mut egui::Ui) -> Option<Action> {
     let mut action = None;
     let entries = [
-        ("Text", Glyph::Text, Some(Action::Text), ""),
-        ("Address", Glyph::Address, Some(Action::Address), ""),
-        ("Image", Glyph::Image, Some(Action::Image), ""),
-        ("Shape", Glyph::Shape, Some(Action::Shape), ""),
-        ("Line", Glyph::Line, Some(Action::Line), ""),
-        ("Barcode", Glyph::Barcode, Some(Action::Barcode), ""),
-        ("QR Code", Glyph::Qr, Some(Action::Qr), ""),
-        ("Date and Time", Glyph::Date, Some(Action::Date), ""),
-        ("Counter", Glyph::Counter, Some(Action::Counter), ""),
-        ("More objects", Glyph::More, None, "Additional objects are not implemented yet."),
+        ("Text", Glyph::Text, Action::Text),
+        ("Address", Glyph::Address, Action::Address),
+        ("Image", Glyph::Image, Action::Image),
+        ("Shape", Glyph::Shape, Action::Shape),
+        ("Line", Glyph::Line, Action::Line),
+        ("Barcode", Glyph::Barcode, Action::Barcode),
+        ("QR Code", Glyph::Qr, Action::Qr),
+        ("Date and Time", Glyph::Date, Action::Date),
+        ("Counter", Glyph::Counter, Action::Counter),
     ];
-    ui.vertical(|ui| {
-        for (label, glyph, command, why) in entries {
-            let enabled = command.is_some();
-            let response = ui.add_enabled(enabled, egui::Button::new("").min_size(Vec2::splat(36.0)).sense(Sense::click()));
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-            draw_glyph(ui, response.rect, glyph, enabled);
-            let response = if enabled { response.on_hover_text(label) } else { response.on_disabled_hover_text(why) };
-            if response.clicked() { action = command; }
+    crate::appearance::panel(ui, 5).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (label, glyph, command) in entries {
+            let response = ui.add(egui::Button::new("").frame_when_inactive(false)
+                .min_size(Vec2::splat(36.0)).sense(Sense::click())).on_hover_text(label);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            draw_glyph(ui, response.rect, glyph, response.hovered() || response.has_focus());
+            if response.clicked() { action = Some(command); }
         }
     });
     action

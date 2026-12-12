@@ -101,9 +101,8 @@ impl Converter {
                         };
                         if let Some(files) = dialog.pick_files() { self.source = Some(Source::Files(files)); }
                     }
-                    if ui.button("Choose source folder…").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().set_title("Choose the source label folder").pick_folder() { self.source = Some(Source::Folder(folder)); }
-                    }
+                    if ui.button("Choose source folder…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new().set_title("Choose the source label folder").pick_folder() { self.source = Some(Source::Folder(folder)); }
                 });
                 match &self.source {
                     Some(Source::Files(files)) => { ui.label(format!("{} selected file(s)", files.len())); }
@@ -118,9 +117,8 @@ impl Converter {
                 ui.radio_value(&mut self.destination_mode, DestinationMode::NewFolder, "In a new folder");
                 if self.destination_mode != DestinationMode::BesideOriginals {
                     ui.horizontal(|ui| {
-                        if ui.button("Choose location…").clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().set_title("Choose the destination location").pick_folder() { self.output = Some(folder); }
-                        }
+                        if ui.button("Choose location…").clicked()
+                            && let Some(folder) = rfd::FileDialog::new().set_title("Choose the destination location").pick_folder() { self.output = Some(folder); }
                         if self.destination_mode == DestinationMode::NewFolder && ui.button("Use current directory").clicked() { self.output = None; }
                     });
                     if let Some(folder) = &self.output { ui.label(folder.display().to_string()); }
@@ -144,16 +142,14 @@ impl Converter {
             });
             if busy {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(&self.status); });
-                if ui.button("Stop after current label").clicked() {
-                    if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Release); self.status = "Stopping after the current label…".into(); }
-                }
+                if ui.button("Stop after current label").clicked()
+                    && let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Release); self.status = "Stopping after the current label…".into(); }
             } else if !self.status.is_empty() { ui.label(&self.status); }
             if !busy {
                 for folder in &self.output_folders {
                     let label = if self.output_folders.len() == 1 { "Open output folder".to_owned() } else { format!("Open {}", folder.display()) };
-                    if ui.button(label).on_hover_text(folder.display().to_string()).clicked() {
-                        if let Err(error) = open_output_folder(folder) { self.details.push(error); }
-                    }
+                    if ui.button(label).on_hover_text(folder.display().to_string()).clicked()
+                        && let Err(error) = open_output_folder(folder) { self.details.push(error); }
                 }
             }
             if !self.details.is_empty() {
@@ -445,7 +441,7 @@ mod tests {
     }
     #[test]
     fn multiple_destinations_are_offered_without_launching_many_windows() {
-        let mut converter = Converter::default(); converter.open_when_finished = true;
+        let mut converter = Converter { open_when_finished: true, ..Default::default() };
         let folders = vec![PathBuf::from("C:\\one"), PathBuf::from("C:\\two")];
         converter.finish_with(Summary { converted: 2, processed: 2, total: 2, output_folders: folders.clone(), ..Default::default() }, |_| panic!("do not launch multiple Explorer windows automatically"));
         assert_eq!(converter.output_folders, folders); assert!(converter.status.contains("Choose an output folder"));

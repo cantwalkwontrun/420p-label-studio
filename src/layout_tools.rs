@@ -51,6 +51,16 @@ pub struct LayoutState {
 }
 
 impl LayoutState {
+    pub fn same_contents(&self, other: &Self) -> bool {
+        self.manual == other.manual && self.locked == other.locked && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| {
+                a.name == b.name && a.kind == b.kind && a.allow_overlap == b.allow_overlap
+                    && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
+            })
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.items.iter().any(|item| item.name.eq_ignore_ascii_case(name))
+    }
     pub fn is_manual(&self) -> bool { self.manual }
     pub fn is_locked(&self) -> bool { self.locked }
     pub fn selected_count(&self) -> usize { self.items.iter().filter(|item| item.selected).count() }
@@ -97,6 +107,26 @@ impl LayoutState {
         changed
     }
 
+    /// A rejected drag must not enable manual mode, select a different
+    /// object or dirty an otherwise unchanged document.
+    pub fn try_drop(&mut self, snapshot: &Value, objects: &[crate::canvas_layout::Object],
+        name: &str, x: f64, y: f64) -> Result<Option<crate::canvas_layout::MoveVisual>, String> {
+        use crate::canvas_layout::{MoveVisual, collision_at, within_native_overlap};
+        if self.locked { return Err("Unlock the layout before moving an object.".into()); }
+        let moving = objects.iter().find(|o| o.name.eq_ignore_ascii_case(name))
+            .ok_or("The selected object is no longer in the layout.")?;
+        if let Some(other) = collision_at(objects, moving, x, y, |a, b, width, height|
+            self.allows_overlap(a, b) || within_native_overlap(snapshot, a, b, width, height)) {
+            return Err(format!("That position overlaps {other}. Move the objects apart or allow overlap for both in Object layout."));
+        }
+        let mut candidate = self.clone();
+        if !candidate.is_manual() { candidate.enable_manual(snapshot)?; }
+        if !candidate.move_object(name, x, y)? { return Ok(None); }
+        candidate.select_only(name);
+        *self = candidate;
+        Ok(Some(MoveVisual { object: moving.clone(), x, y }))
+    }
+
     /// Commit a drag request; the SDK still validates the printable canvas,
     /// overlap policy and actual rendered positions before printing.
     pub fn move_object(&mut self, name: &str, x: f64, y: f64) -> Result<bool, String> {
@@ -122,7 +152,7 @@ impl LayoutState {
         }
         if requested.len() == self.items.len() { return Err("A manual layout must retain at least one object.".into()); }
         let mut items: Vec<Item> = self.items.iter().filter(|item| !requested.contains(&item.name.to_lowercase())).cloned().collect();
-        if !items.iter().any(|item| item.selected) { if let Some(first) = items.first_mut() { first.selected = true; } }
+        if !items.iter().any(|item| item.selected) && let Some(first) = items.first_mut() { first.selected = true; }
         self.items = items;
         self.status = format!("Removed {} object{}; other positions were preserved.", names.len(), if names.len() == 1 { "" } else { "s" });
         Ok(true)
@@ -171,11 +201,10 @@ impl LayoutState {
             return Err("The SDK object list does not match the requested removals; existing positions were preserved.".into());
         }
         for old in &self.items {
-            if let Some(new) = incoming.iter().find(|item| item.name.eq_ignore_ascii_case(&old.name)) {
-                if !new.kind.eq_ignore_ascii_case(&old.kind) {
+            if let Some(new) = incoming.iter().find(|item| item.name.eq_ignore_ascii_case(&old.name))
+                && !new.kind.eq_ignore_ascii_case(&old.kind) {
                     return Err(format!("The object '{}' changed type; its layout was not changed.", old.name));
                 }
-            }
         }
         let added: Vec<String> = incoming.iter().filter(|item| !existing_names.contains(&item.name.to_lowercase())).map(|item| item.name.clone()).collect();
         let mut merged: Vec<Item> = self.items.iter().filter(|item| incoming_names.contains(&item.name.to_lowercase())).cloned().collect();
@@ -185,7 +214,7 @@ impl LayoutState {
             merged.push(item);
         }
         validate_names(&merged)?;
-        if !merged.iter().any(|item| item.selected) { if let Some(first) = merged.first_mut() { first.selected = true; } }
+        if !merged.iter().any(|item| item.selected) && let Some(first) = merged.first_mut() { first.selected = true; }
         self.items = merged;
         self.status = if !needs_adjustment.is_empty() {
             format!("Preserved existing positions. Move {} before printing; no clear space was found.", needs_adjustment.join(", "))
@@ -370,7 +399,8 @@ fn place_new_object(item: &mut Item, existing: &[Item], printable_canvas: Option
     };
     if fits(item.x, item.y) { return true; }
     let mut xs = vec![0.0]; let mut ys = vec![0.0];
-    if item.x >= 0.0 { xs.push(item.x); } if item.y >= 0.0 { ys.push(item.y); }
+    if item.x >= 0.0 { xs.push(item.x); }
+    if item.y >= 0.0 { ys.push(item.y); }
     for other in existing { xs.push(other.x + other.width); ys.push(other.y + other.height); }
     xs.sort_by(f64::total_cmp); xs.dedup_by(|a, b| (*a - *b).abs() < 0.001);
     ys.sort_by(f64::total_cmp); ys.dedup_by(|a, b| (*a - *b).abs() < 0.001);
@@ -450,6 +480,21 @@ mod tests {
         {"Name":"Extra1","Kind":"ShapeObject","Xmm":12.0,"Ymm":0.0,"WidthMm":4.0,"HeightMm":4.0,"Layer":1,"IsValid":true,"InCanvas":true},
         {"Name":"TextObject0","Kind":"TextObject","Xmm":0.0,"Ymm":0.0,"WidthMm":10.0,"HeightMm":4.0,"Layer":0,"IsValid":true,"InCanvas":true}
     ]) }
+
+    #[test]
+    fn failed_and_locked_drops_do_not_mutate_layout() {
+        let snapshot = snapshot();
+        let objects = crate::canvas_layout::objects_from_snapshot(&snapshot).unwrap();
+        let mut state = LayoutState::default();
+        let initial = state.clone();
+        assert!(state.try_drop(&snapshot, &objects, "Extra1", 1.0, 0.0).is_err());
+        assert_eq!(initial, state);
+        assert!(state.try_drop(&snapshot, &objects, "Extra1", 13.0, 0.0).unwrap().is_some());
+        state.toggle_locked();
+        let locked = state.clone();
+        assert!(state.try_drop(&snapshot, &objects, "Extra1", 15.0, 0.0).is_err());
+        assert_eq!(locked, state);
+    }
 
     #[test]
     fn automatic_and_manual_requests_round_trip() {
@@ -533,7 +578,7 @@ mod tests {
         let mut state = LayoutState::default(); state.enable_manual(&snapshot()).unwrap();
         state.items[0].x = 7.25; state.items[0].allow_overlap = true;
         state.items[1].x = 31.0; state.items[1].selected = true;
-        assert!(state.move_selected(Order::Front) == false); // Both are selected.
+        assert!(!state.move_selected(Order::Front)); // Both are selected.
         let before = state.request_value().unwrap().unwrap();
         let mut incoming = snapshot();
         incoming[0]["Xmm"] = json!(70.0); incoming[1]["Xmm"] = json!(60.0);

@@ -1,7 +1,7 @@
 //! Recent label paths are stored locally and never uploaded.
 use std::{io::Read, path::{Path, PathBuf}};
 fn location() -> Option<PathBuf> {
-    #[cfg(test)] { return std::env::var_os("DYMO_TEST_RECENTS_DIR").map(|p| PathBuf::from(p).join("recent-labels.json")); }
+    #[cfg(test)] { std::env::var_os("DYMO_TEST_RECENTS_DIR").map(|p| PathBuf::from(p).join("recent-labels.json"))}
     #[cfg(not(test))] { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("420P Label Studio").join("recent-labels.json")) }
 }
 pub fn load() -> Vec<PathBuf> {

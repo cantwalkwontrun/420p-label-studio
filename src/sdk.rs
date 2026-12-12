@@ -73,6 +73,8 @@ fn read_device_status(bridge: PathBuf, request: serde_json::Value) -> Result<Dev
 pub struct Preview {
     pub image: image::RgbaImage,
     pub paper: image::Rgba<u8>,
+    pub has_ink: bool,
+    pub counter_marks: std::collections::BTreeMap<String, String>,
     pub print_issue: Option<String>,
     pub design_image: Option<image::RgbaImage>,
     pub dimensions_mm: Option<(f64, f64)>,
@@ -87,14 +89,10 @@ pub struct Preview {
     pub snapshot: std::sync::Arc<PrintSnapshot>,
 }
 
-pub fn image_has_ink(image: &image::RgbaImage, paper: image::Rgba<u8>) -> bool {
-    image.pixels().any(|pixel| pixel[3] != 0 && *pixel != paper)
-}
-
 impl Preview {
     pub fn check_printable(&self) -> Result<(), String> {
         if let Some(issue) = &self.print_issue { return Err(issue.clone()); }
-        if !image_has_ink(&self.image, self.paper) { return Err("The preview contains no printable ink.".into()); }
+        if !self.has_ink { return Err("The preview contains no printable ink.".into()); }
         Ok(())
     }
 }
@@ -163,22 +161,51 @@ fn editor_bridge() -> Result<PathBuf, String> {
     Ok(std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe"))
 }
 
-pub fn preview(template: String, text: String, image_path: String, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, objects: Vec<serde_json::Value>, layout: Option<Vec<serde_json::Value>>, native: Option<crate::native_labels::NativeLabel>) -> Result<Preview, String> {
-    let bridge = editor_bridge()?;
-    let snapshot = std::sync::Arc::new(make_snapshot_with_native(&template, &image_path, monochrome, cutoff, width, bold, italic, underline, font, align, layout, native)?);
-    preview_snapshot_with_bridge(bridge, snapshot, text, objects, true)
+/// Editor and SDK use the same image bytes even during a same-path refresh.
+pub struct LabelSource {
+    pub template: String,
+    pub image_path: String,
+    pub monochrome: bool,
+    pub cutoff: u8,
+    pub width: u8,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub font: String,
+    pub align: String,
+    pub native: Option<crate::native_labels::NativeLabel>,
+    pub fallback: Option<std::sync::mpsc::Sender<image::RgbaImage>>,
 }
 
-/// Inspect the complete object set without printing, merge explicitly removed
-/// objects, and then produce the only preview eligible for printing. Both
-/// requests use identical frozen template and image bytes.
-pub fn preview_reconciled(template: String, text: String, image_path: String, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, objects: Vec<serde_json::Value>, mut layout: crate::layout_tools::LayoutState, allowed_removals: Vec<String>, native: Option<crate::native_labels::NativeLabel>) -> Result<(crate::layout_tools::LayoutState, Result<Preview, String>), String> {
-    let bridge = editor_bridge()?;
-    preview_reconciled_with_bridge(bridge, template, text, image_path, monochrome, cutoff, width, bold, italic, underline, font, align, objects, &mut layout, allowed_removals, native)
+#[cfg(test)]
+impl Default for LabelSource {
+    fn default() -> Self {
+        Self { template: String::new(), image_path: String::new(), monochrome: false,
+               cutoff: 128, width: 9, bold: false, italic: false, underline: false,
+               font: "Segoe UI".into(), align: "Center".into(), native: None, fallback: None }
+    }
 }
 
-fn preview_reconciled_with_bridge(bridge: PathBuf, template: String, text: String, image_path: String, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, objects: Vec<serde_json::Value>, layout: &mut crate::layout_tools::LayoutState, allowed_removals: Vec<String>, native: Option<crate::native_labels::NativeLabel>) -> Result<(crate::layout_tools::LayoutState, Result<Preview, String>), String> {
-    let mut snapshot = make_snapshot_with_native(&template, &image_path, monochrome, cutoff, width, bold, italic, underline, font, align, None, native)?;
+pub fn preview(source: LabelSource, text: String, objects: Vec<serde_json::Value>) -> Result<Preview, String> {
+    preview_with_bridge(editor_bridge()?, source, text, objects)
+}
+
+pub fn preview_reconciled(source: LabelSource, text: String, objects: Vec<serde_json::Value>,
+    mut layout: crate::layout_tools::LayoutState, allowed_removals: Vec<String>)
+    -> Result<(crate::layout_tools::LayoutState, Result<Preview, String>), String> {
+    preview_reconciled_with_bridge(editor_bridge()?, source, text, objects, &mut layout, allowed_removals)
+}
+
+fn preview_reconciled_with_bridge(bridge: PathBuf, source: LabelSource, text: String,
+    objects: Vec<serde_json::Value>, layout: &mut crate::layout_tools::LayoutState, mut allowed_removals: Vec<String>)
+    -> Result<(crate::layout_tools::LayoutState, Result<Preview, String>), String> {
+    let mut snapshot = make_snapshot(source, None)?;
+    // Reverting to an originally text-free native document removes the
+    // editor's temporary primary box. Never authorise removing a native box.
+    if text.is_empty() && snapshot.native.as_ref().is_some_and(|n|
+        n.text.is_empty() && !n.object_names.iter().any(|name| name.eq_ignore_ascii_case("TextObject0"))) {
+        allowed_removals.push("TextObject0".into());
+    }
     let inspection = request_snapshot(bridge.clone(), "inspect-layout", &snapshot, text.clone(), 1, objects.clone(), false)?;
     let all = inspection.get("allLayouts").ok_or("The SDK did not provide the complete object list.")?;
     let names: std::collections::HashSet<_> = all.as_array().ok_or("The SDK object list is invalid.")?.iter().filter_map(|item| item["Name"].as_str().map(str::to_lowercase)).collect();
@@ -196,15 +223,18 @@ fn preview_reconciled_with_bridge(bridge: PathBuf, template: String, text: Strin
     Ok((layout.clone(), preview))
 }
 
-#[cfg(test)]
-fn preview_with_bridge(bridge: PathBuf, template: String, text: String, image_path: String, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, objects: Vec<serde_json::Value>) -> Result<Preview, String> {
-    let snapshot = std::sync::Arc::new(make_snapshot(&template, &image_path, monochrome, cutoff, width, bold, italic, underline, font, align, None)?);
+fn preview_with_bridge(bridge: PathBuf, source: LabelSource, text: String, objects: Vec<serde_json::Value>) -> Result<Preview, String> {
+    let snapshot = std::sync::Arc::new(make_snapshot(source, None)?);
     preview_snapshot_with_bridge(bridge, snapshot, text, objects, true)
 }
 
 pub(crate) fn native_preview(native: crate::native_labels::NativeLabel) -> Result<Preview, String> {
     let text = native.text.clone();
-    let snapshot = make_snapshot_with_native("", "", false, 128, native.width, native.bold, native.italic, native.underline, native.font.clone(), native.align.clone(), None, Some(native))?;
+    let snapshot = make_snapshot(LabelSource {
+        template: String::new(), image_path: String::new(), monochrome: false, cutoff: 128,
+        width: native.width, bold: native.bold, italic: native.italic, underline: native.underline,
+        font: native.font.clone(), align: native.align.clone(), native: Some(native), fallback: None,
+    }, None)?;
     preview_snapshot_with_bridge(editor_bridge()?, std::sync::Arc::new(snapshot), text, Vec::new(), false)
 }
 
@@ -214,7 +244,7 @@ pub fn preview_snapshot(snapshot: std::sync::Arc<PrintSnapshot>, text: String, o
 }
 
 fn preview_snapshot_with_bridge(bridge: PathBuf, snapshot: std::sync::Arc<PrintSnapshot>, text: String, objects: Vec<serde_json::Value>, include_design: bool) -> Result<Preview, String> {
-    let result = request_snapshot(bridge, "preview", &snapshot, text, 1, objects.clone(), include_design)?;
+    let mut result = request_snapshot(bridge, "preview", &snapshot, text, 1, objects.clone(), include_design)?;
     let encoded = result["preview"].as_str().ok_or("Preview missing from SDK response")?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| e.to_string())?;
     let dimensions_mm = result["lengthMm"].as_f64().zip(result["canvasWidthMm"].as_f64())
@@ -241,7 +271,10 @@ fn preview_snapshot_with_bridge(bridge: PathBuf, snapshot: std::sync::Arc<PrintS
     for (target, value) in paper.iter_mut().zip(components) {
         *target = value.as_u64().and_then(|number| u8::try_from(number).ok()).ok_or("Invalid tape background from SDK")?;
     }
-    Ok(Preview { paper: image::Rgba(paper), print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
+    let has_ink = result["hasInk"].as_bool().ok_or("Print mask missing from SDK response")?;
+    let counter_marks = serde_json::from_value(result["counterMarks"].take())
+        .map_err(|_| "Invalid counter marks from SDK")?;
+    Ok(Preview { has_ink, counter_marks, paper: image::Rgba(paper), print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
 }
 
 pub fn print_snapshot(snapshot: &PrintSnapshot, text: String, copies: u16, objects: Vec<serde_json::Value>) -> Result<(), String> {
@@ -269,26 +302,31 @@ fn export_snapshot_with_bridge(bridge: PathBuf, snapshot: &PrintSnapshot, text: 
     Ok(bytes)
 }
 
-#[cfg(test)]
-fn make_snapshot(template: &str, image_path: &str, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, layout: Option<Vec<serde_json::Value>>) -> Result<PrintSnapshot, String> {
-    make_snapshot_with_native(template, image_path, monochrome, cutoff, width, bold, italic, underline, font, align, layout, None)
-}
-
-fn make_snapshot_with_native(template: &str, image_path: &str, monochrome: bool, cutoff: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String, layout: Option<Vec<serde_json::Value>>, native: Option<crate::native_labels::NativeLabel>) -> Result<PrintSnapshot, String> {
+fn make_snapshot(source: LabelSource, layout: Option<Vec<serde_json::Value>>) -> Result<PrintSnapshot, String> {
+    let LabelSource { template, image_path, monochrome, cutoff, width, bold, italic,
+                      underline, font, align, native, fallback } = source;
     let template_base64 = if let Some(document) = &native {
         // NativeLabel validated both the decoded size and its base64 on load.
         document.xml.clone()
     } else {
-        let bytes = crate::project_io::read_bounded(std::path::Path::new(template), crate::project_io::NATIVE_LIMIT).map_err(|e| format!("Cannot open template: {e}"))?;
+        let bytes = crate::project_io::read_bounded(std::path::Path::new(&template), crate::project_io::NATIVE_LIMIT).map_err(|e| format!("Cannot open template: {e}"))?;
         if bytes.is_empty() { return Err("Template is empty.".into()); }
         base64::engine::general_purpose::STANDARD.encode(bytes)
     };
     let mut threshold_image_blank = false;
     let image = if image_path.trim().is_empty() { None } else {
-        let data = prepare_image(image_path, monochrome, cutoff)?;
+        let mut data = prepare_image(&image_path, monochrome, cutoff)?;
         threshold_image_blank = monochrome && !data.pixels().any(|pixel| pixel[0] == 0);
         let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(data).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        data.write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        if let Some(sender) = fallback {
+            if monochrome {
+                for pixel in data.pixels_mut() {
+                    if pixel[0] == 255 { pixel[3] = 0; }
+                }
+            }
+            let _ = sender.send(data);
+        }
         Some(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
     };
     let preserve_template_formatting = native.as_ref().is_some_and(|n| n.bold == bold && n.italic == italic && n.underline == underline && n.font == font && n.align == align);
@@ -327,16 +365,18 @@ pub(crate) fn prepare_image(path: &str, monochrome: bool, cutoff: u8) -> Result<
 mod tests {
     use super::*;
     #[test]
-    fn ink_check_uses_tape_colour_even_at_the_first_pixel() {
-        let paper = image::Rgba([255, 230, 0, 255]);
-        let ink = image::Rgba([0, 0, 0, 255]);
-        let blank = image::RgbaImage::from_pixel(4, 4, paper);
-        let solid = image::RgbaImage::from_pixel(4, 4, ink);
-        let mut corner = blank.clone();
-        corner.put_pixel(0, 0, ink);
-        assert!(!image_has_ink(&blank, paper));
-        assert!(image_has_ink(&solid, paper));
-        assert!(image_has_ink(&corner, paper));
+    fn blank_stock_including_clear_checkerboard_has_no_ink() {
+        let Ok(dir) = std::env::var("DYMO_TEST_TEMPLATE_DIR") else { return; };
+        for width in [6, 9, 12, 19] {
+            for text in ["", "X"] {
+                let source = LabelSource {
+                    template: PathBuf::from(&dir).join(format!("{width}mm.dymo")).to_string_lossy().into_owned(),
+                    width, ..Default::default()
+                };
+                let result = preview(source, text.into(), vec![]).unwrap();
+                assert_eq!(result.check_printable().is_ok(), !text.is_empty(), "{width} mm");
+            }
+        }
     }
     #[test]
     fn device_status_clears_stale_details_and_rejects_invalid_values() {
@@ -434,7 +474,7 @@ mod tests {
     #[test]
     fn sdk_preview_roundtrip_when_fixture_supplied() {
         let (Ok(bridge), Ok(template)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE")) else { return; };
-        let image = preview_with_bridge(PathBuf::from(bridge), template, "Test Print".to_string(), String::new(), false, 128, 6, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).expect("SDK must render the fixture");
+        let image = preview_with_bridge(PathBuf::from(bridge), LabelSource { template, width: 6, ..Default::default() }, "Test Print".to_string(), vec![]).expect("SDK must render the fixture");
         assert!(image.image.width() > 0 && image.image.height() > 0);
         assert!(image.image.pixels().any(|p| p[0] < 128 && p[3] > 0), "rendered text must contain dark pixels");
     }
@@ -443,7 +483,7 @@ mod tests {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         for width in [6, 9, 12, 19] {
             let template = PathBuf::from(&dir).join(format!("{width}mm.dymo"));
-            let image = preview_with_bridge(PathBuf::from(&bridge), template.to_string_lossy().into_owned(), "Test Print".into(), String::new(), false, 128, width, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).expect("SDK should render the tape template");
+            let image = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.to_string_lossy().into_owned(), width, ..Default::default() }, "Test Print".into(), vec![]).expect("SDK should render the tape template");
             assert!(image.image.width() > 0 && image.image.height() > 0);
             assert!(image.image.pixels().any(|p| p[0] < 128 && p[3] > 0));
             assert!(image.dimensions_mm.is_some(), "SDK label dimensions should be available for the fixture");
@@ -454,7 +494,7 @@ mod tests {
     fn renamed_template_cannot_misrepresent_tape_geometry_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let mut snapshot = make_snapshot(&template, "", false, 128, 19, false, false, false, "Segoe UI".into(), "Center".into(), None).unwrap();
+        let mut snapshot = make_snapshot(LabelSource { template: template.clone(), width: 19, ..Default::default() }, None).unwrap();
         let xml = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(&snapshot.template_base64).unwrap()).unwrap();
         snapshot.template_base64 = base64::engine::general_purpose::STANDARD.encode(xml.replace("9MMX7M-TAPE BLACK/YELLOW", "19X7-TAPE BLACK/RED"));
         let result = preview_snapshot_with_bridge(PathBuf::from(bridge), std::sync::Arc::new(snapshot), "Test".into(), vec![], false);
@@ -465,7 +505,7 @@ mod tests {
     fn sdk_dimensions_follow_automatic_label_length_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let render = |text: &str| preview_with_bridge(PathBuf::from(&bridge), template.clone(), text.into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let render = |text: &str| preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, text.into(), vec![]).unwrap();
         let short = render("Test").dimensions_mm.unwrap();
         let long = render("This is a much longer label that must expand the tape").dimensions_mm.unwrap();
         assert!(long.0 > short.0, "automatic label length must grow with content");
@@ -475,7 +515,7 @@ mod tests {
     fn high_resolution_design_preserves_standard_preview_and_falls_back_for_barcodes_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), objects).unwrap();
+        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Test".into(), objects).unwrap();
         let ordinary = render(vec![]);
         let high = ordinary.design_image.as_ref().expect("SDK should supply the high-resolution design");
         assert!(high.width() >= ordinary.image.width() * 3 && high.height() >= ordinary.image.height() * 3);
@@ -489,7 +529,7 @@ mod tests {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let temporary = std::env::temp_dir().join(format!("dymo-snapshot-{}-{}.dymo", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::copy(PathBuf::from(dir).join("9mm.dymo"), &temporary).unwrap();
-        let original = preview_with_bridge(PathBuf::from(&bridge), temporary.to_string_lossy().into_owned(), "Snapshot".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let original = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: temporary.to_string_lossy().into_owned(), ..Default::default() }, "Snapshot".into(), vec![]).unwrap();
         std::fs::write(&temporary, "not a template").unwrap();
         let again = preview_snapshot_with_bridge(PathBuf::from(bridge), original.snapshot.clone(), "Snapshot".into(), vec![], false).unwrap();
         assert_eq!(again.image, original.image);
@@ -503,7 +543,7 @@ mod tests {
         let mut source = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]));
         for y in 2..14 { source.put_pixel(3, y, image::Rgba([0, 0, 0, 255])); }
         source.save(&path).unwrap();
-        let preview = preview_with_bridge(PathBuf::from(&bridge), template, "Snapshot".into(), path.to_string_lossy().into_owned(), true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let preview = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template, image_path: path.to_string_lossy().into_owned(), monochrome: true, ..Default::default() }, "Snapshot".into(), vec![]).unwrap();
         std::fs::write(&path, b"changed image").unwrap();
         let again = preview_snapshot_with_bridge(PathBuf::from(bridge), preview.snapshot.clone(), "Snapshot".into(), vec![], false).unwrap();
         assert_eq!(again.image, preview.image);
@@ -519,9 +559,9 @@ mod tests {
         for y in 4..20 { for x in 4..10 { image.put_pixel(x, y, image::Rgba([0, 0, 0, 255])); } }
         image.save(&image_path).unwrap();
         let objects = vec![serde_json::json!({"kind":"shape","name":"Extra1","value":"","variant":"Rectangle","xmm":0,"ymm":0,"widthMm":5,"heightMm":5})];
-        let original = preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Export test".into(), image_path.to_string_lossy().into_owned(), true, 128, 9, true, false, true, "Segoe UI".into(), "Center".into(), objects.clone()).unwrap();
+        let original = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), image_path: image_path.to_string_lossy().into_owned(), monochrome: true, bold: true, underline: true, ..Default::default() }, "Export test".into(), objects.clone()).unwrap();
         let layout = original.all_layouts.as_ref().unwrap().iter().map(|row| serde_json::json!({"Name":row["Name"],"Xmm":row["Xmm"],"Ymm":row["Ymm"],"WidthMm":row["WidthMm"],"HeightMm":row["HeightMm"],"Layer":row["Layer"],"AllowOverlap":true})).collect();
-        let snapshot = std::sync::Arc::new(make_snapshot(&template, image_path.to_str().unwrap(), true, 128, 9, true, false, true, "Segoe UI".into(), "Center".into(), Some(layout)).unwrap());
+        let snapshot = std::sync::Arc::new(make_snapshot(LabelSource { template: template.clone(), image_path: image_path.to_string_lossy().into_owned(), monochrome: true, bold: true, underline: true, ..Default::default() }, Some(layout)).unwrap());
         let positioned = preview_snapshot_with_bridge(PathBuf::from(&bridge), snapshot.clone(), "Export test".into(), objects.clone(), false).unwrap();
         // Export must not reopen a subsequently modified source image.
         std::fs::write(&image_path, b"image source changed").unwrap();
@@ -536,7 +576,7 @@ mod tests {
     fn qr_payload_survives_export_and_changes_the_rendered_code() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("19mm.dymo");
-        let snapshot = std::sync::Arc::new(make_snapshot(template.to_str().unwrap(), "", true, 128, 19, false, false, false, "Segoe UI".into(), "Center".into(), None).unwrap());
+        let snapshot = std::sync::Arc::new(make_snapshot(LabelSource { template: template.to_string_lossy().into_owned(), monochrome: true, width: 19, ..Default::default() }, None).unwrap());
         let mut images = Vec::new();
         for value in ["ITEM-A", "https://example.org/asset/B"] {
             let qr = serde_json::json!({"kind":"qr","name":"Extra1","value":value,"xmm":0,"ymm":0,"widthMm":13,"heightMm":13});
@@ -564,7 +604,7 @@ mod tests {
             "xml":base64::engine::general_purpose::STANDARD.encode(template.as_bytes()), "width":9, "text":"AlphaBravo",
             "bold":false, "italic":false, "underline":false, "font":"Segoe UI", "align":"Center"
         })).unwrap();
-        let snapshot = make_snapshot_with_native("", "", false, 128, 9, false, false, false, "Segoe UI".into(), "Right".into(), None, Some(imported)).unwrap();
+        let snapshot = make_snapshot(LabelSource { align: "Right".into(), native: Some(imported), ..Default::default() }, None).unwrap();
         let bytes = export_snapshot_with_bridge(bridge.into(), &snapshot, "AlphaBravo".into(), vec![]).unwrap();
         let xml = std::str::from_utf8(&bytes).unwrap();
         let fonts: Vec<_> = xml.split("<FontInfo>").skip(1).map(|s| s.split("</FontInfo>").next().unwrap()).collect();
@@ -583,7 +623,7 @@ mod tests {
     fn imported_live_dates_and_embedded_counters_are_rejected_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let snapshot = make_snapshot(&template, "", true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), None).unwrap();
+        let snapshot = make_snapshot(LabelSource { template: template.clone(), monochrome: true, ..Default::default() }, None).unwrap();
         let date = serde_json::json!({"kind":"date","name":"Extra1","value":"2000-01-01T00:00","variant":"DateAndTime","xmm":0,"ymm":0,"widthMm":25,"heightMm":7});
         let bytes = export_snapshot_with_bridge(PathBuf::from(&bridge), &snapshot, "".into(), vec![date]).unwrap();
         let static_xml = String::from_utf8(bytes).unwrap();
@@ -614,7 +654,7 @@ mod tests {
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
         let path = std::env::temp_dir().join(format!("dymo-threshold-{}-{}.png", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         image::RgbaImage::from_pixel(24, 24, image::Rgba([120, 120, 120, 255])).save(&path).unwrap();
-        let render = |cutoff| preview_with_bridge(PathBuf::from(&bridge), template.clone(), String::new(), path.to_string_lossy().into_owned(), true, cutoff, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let render = |cutoff| preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), image_path: path.to_string_lossy().into_owned(), monochrome: true, cutoff, ..Default::default() }, String::new(), vec![]).unwrap();
         let white = render(50);
         let black = render(200);
         assert!(white.check_printable().is_err());
@@ -629,7 +669,7 @@ mod tests {
     fn sdk_additional_objects_render_and_invalid_geometry_is_rejected_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), objects);
+        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Test".into(), objects);
         let qr = serde_json::json!({"kind":"qr", "name":"Extra1", "value":"sample", "xmm":0, "ymm":0, "widthMm":5, "heightMm":5});
         let preview = render(vec![qr.clone()]).expect("SDK should render text and a QR object");
         assert_eq!(preview.object_layouts.len(), 1);
@@ -641,12 +681,12 @@ mod tests {
     fn manual_layout_requires_all_objects_and_rejects_unknown_ones_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let original = preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Manual layout".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let original = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Manual layout".into(), vec![]).unwrap();
         assert!(original.printable_dimensions_mm.is_some());
         let rows = original.all_layouts.unwrap();
         assert!(!rows.is_empty());
         let specs = rows.iter().map(|r| serde_json::json!({"Name":r["Name"],"Xmm":r["Xmm"],"Ymm":r["Ymm"],"WidthMm":r["WidthMm"],"HeightMm":r["HeightMm"],"Layer":r["Layer"],"AllowOverlap":true})).collect::<Vec<_>>();
-        let make = |layout| std::sync::Arc::new(make_snapshot(&template, "", false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), Some(layout)).unwrap());
+        let make = |layout| std::sync::Arc::new(make_snapshot(LabelSource { template: template.clone(), ..Default::default() }, Some(layout)).unwrap());
         let good = preview_snapshot_with_bridge(PathBuf::from(&bridge), make(specs.clone()), "Manual layout".into(), vec![], false).expect("the SDK should render its own resolved layout");
         assert_eq!(good.all_layouts.unwrap().len(), specs.len());
         let mut invalid = specs; invalid[0]["Name"] = serde_json::json!("UnknownObject");
@@ -656,7 +696,7 @@ mod tests {
     fn native_overlaps_use_the_original_extent_for_both_dragging_and_sdk_validation() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo");
-        let mut snapshot = make_snapshot(template.to_str().unwrap(), "", false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), None).unwrap();
+        let mut snapshot = make_snapshot(LabelSource { template: template.to_string_lossy().into_owned(), ..Default::default() }, None).unwrap();
         let shape = |name, x| serde_json::json!({"kind":"shape","name":name,"value":"","variant":"Rectangle","xmm":x,"ymm":0,"widthMm":5,"heightMm":5});
         let objects = vec![shape("Extra1", 0), shape("Extra2", 6)];
         let auto = request_snapshot(bridge.clone().into(), "inspect-layout", &snapshot, String::new(), 1, objects.clone(), false).unwrap();
@@ -697,35 +737,54 @@ mod tests {
     fn manual_layout_add_and_remove_preserves_existing_position_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let original = preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let original = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Test".into(), vec![]).unwrap();
         let mut layout = crate::layout_tools::LayoutState::default();
         layout.enable_manual(&serde_json::Value::Array(original.all_layouts.unwrap())).unwrap();
         let text_name = layout.save_value()["objects"][0]["name"].as_str().unwrap().to_owned();
         layout.move_object(&text_name, 3.005, 0.0).unwrap();
         let before = layout.save_value()["objects"][0].clone();
         let shape = serde_json::json!({"kind":"shape","name":"Extra1","value":"","variant":"Rectangle","xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
-        let (mut added, preview) = preview_reconciled_with_bridge(PathBuf::from(&bridge), template.clone(), "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![shape], &mut layout, vec![], None).unwrap();
+        let (mut added, preview) = preview_reconciled_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Test".into(), vec![shape], &mut layout, vec![]).unwrap();
         preview.expect("the merged manual layout should render");
         let saved = added.save_value();
         let retained = saved["objects"].as_array().unwrap().iter().find(|item| item["name"] == text_name).unwrap();
         assert_eq!(retained["x"], before["x"]);
         assert!(saved["objects"].as_array().unwrap().iter().any(|item| item["name"] == "Extra1"));
-        let (removed, preview) = preview_reconciled_with_bridge(PathBuf::from(bridge), template, "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![], &mut added, vec!["Extra1".into()], None).unwrap();
+        let (removed, preview) = preview_reconciled_with_bridge(PathBuf::from(bridge), LabelSource { template, ..Default::default() }, "Test".into(), vec![], &mut added, vec!["Extra1".into()]).unwrap();
         preview.expect("the retained manual layout should render after removal");
         assert_eq!(removed.save_value()["objects"][0]["x"], before["x"]);
         assert_eq!(removed.save_value()["objects"].as_array().unwrap().len(), 1);
     }
     #[test]
+    fn clearing_synthetic_native_text_preserves_manual_shape() {
+        let Ok(dir) = std::env::var("DYMO_TEST_TEMPLATE_DIR") else { return; };
+        let native = crate::native_labels::read(&PathBuf::from(dir).join("9mm.dymo")).unwrap();
+        let source = || LabelSource { native: Some(native.clone()), ..Default::default() };
+        let shape = serde_json::json!({"kind":"shape","name":"Extra1","variant":"Rectangle",
+            "xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
+        let initial = preview(source(), "Test".into(), vec![shape.clone()]).unwrap();
+        let mut layout = crate::layout_tools::LayoutState::default();
+        layout.enable_manual(&serde_json::Value::Array(initial.all_layouts.unwrap())).unwrap();
+        let saved = layout.save_value();
+        let restored = crate::layout_tools::LayoutState::load_value(&saved).unwrap();
+        let (new, rendered) = preview_reconciled(source(), String::new(), vec![shape], restored, vec![]).unwrap();
+        rendered.unwrap().check_printable().unwrap();
+        assert!(new.contains("Extra1"));
+        assert!(!new.contains("TextObject0"));
+        assert_eq!(new.save_value()["objects"][0]["x"], saved["objects"][1]["x"]);
+    }
+
+    #[test]
     fn empty_primary_text_does_not_block_a_shape_but_visible_text_still_does_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
         let shape = serde_json::json!({"kind":"shape","name":"Extra1","value":"","variant":"Rectangle","xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
-        let auto = preview_with_bridge(PathBuf::from(&bridge), template.clone(), String::new(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![shape.clone()]).unwrap();
+        let auto = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, String::new(), vec![shape.clone()]).unwrap();
         let mut layout = crate::layout_tools::LayoutState::default();
         layout.enable_manual(&serde_json::Value::Array(auto.all_layouts.unwrap())).unwrap();
         layout.move_object("Extra1", 0.0, 0.0).unwrap();
         let request = layout.request_value().unwrap().unwrap().as_array().unwrap().clone();
-        let snapshot = std::sync::Arc::new(make_snapshot(&template, "", false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), Some(request)).unwrap());
+        let snapshot = std::sync::Arc::new(make_snapshot(LabelSource { template: template.clone(), ..Default::default() }, Some(request)).unwrap());
         let blank = preview_snapshot_with_bridge(PathBuf::from(&bridge), snapshot.clone(), String::new(), vec![shape.clone()], false).expect("blank text should not block the shape");
         assert!(blank.empty_primary_text.is_some());
         assert!(preview_snapshot_with_bridge(PathBuf::from(bridge), snapshot, "Test".into(), vec![shape], false).is_err(), "visible text must still reject unapproved overlap");
@@ -734,7 +793,7 @@ mod tests {
     fn removing_date_reproduces_the_original_image_preview_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir), Ok(icon)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR"), std::env::var("DYMO_TEST_IMAGE")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), template.clone(), String::new(), icon.clone(), true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), objects);
+        let render = |objects| preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), image_path: icon.clone(), monochrome: true, ..Default::default() }, String::new(), objects);
         let before = render(vec![]).unwrap();
         let date = serde_json::json!({"kind":"date","name":"Extra1","value":"2026-10-29T12:34","variant":"DateAndTime","xmm":0,"ymm":0,"widthMm":25,"heightMm":7});
         let with_date = render(vec![date]).unwrap();
@@ -749,7 +808,7 @@ mod tests {
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
         for (kind, value) in [("text", "extra"), ("address", "Example"), ("barcode", "12345"), ("qr", "sample"), ("shape", ""), ("line", ""), ("date", "2026-10-29"), ("counter", "")] {
             let item = serde_json::json!({"kind":kind,"name":"Extra1","value":value,"xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
-            let preview = preview_with_bridge(PathBuf::from(&bridge), template.clone(), "Test".into(), String::new(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![item]).unwrap_or_else(|e| panic!("{kind} should render: {e}"));
+            let preview = preview_with_bridge(PathBuf::from(&bridge), LabelSource { template: template.clone(), ..Default::default() }, "Test".into(), vec![item]).unwrap_or_else(|e| panic!("{kind} should render: {e}"));
             assert_eq!(preview.object_layouts.len(), 1, "{kind}");
             assert!(preview.image.pixels().any(|pixel| pixel[0] < 128 && pixel[3] > 0), "{kind} should show ink");
         }
@@ -760,7 +819,7 @@ mod tests {
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
         let qr = serde_json::json!({"kind":"qr","name":"Extra1","value":"sample","xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
         let barcode = serde_json::json!({"kind":"barcode","name":"Extra2","value":"12345","xmm":5,"ymm":0,"widthMm":35,"heightMm":5});
-        let result = preview_with_bridge(PathBuf::from(bridge), template, "Test".into(), icon, true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![qr, barcode]);
+        let result = preview_with_bridge(PathBuf::from(bridge), LabelSource { template, image_path: icon, monochrome: true, ..Default::default() }, "Test".into(), vec![qr,barcode]);
         if let Err(error) = result { assert!(error.contains("overlap"), "unexpected error: {error}"); }
         else { /* Some SDK releases may lay this combination out without overlap. */ }
     }
@@ -768,7 +827,7 @@ mod tests {
     fn monochrome_image_and_text_render_together_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir), Ok(icon)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR"), std::env::var("DYMO_TEST_IMAGE")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo");
-        let image = preview_with_bridge(PathBuf::from(bridge), template.to_string_lossy().into_owned(), "Test Print".into(), icon, true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).expect("SDK should render monochrome image and text");
+        let image = preview_with_bridge(PathBuf::from(bridge), LabelSource { template: template.to_string_lossy().into_owned(), image_path: icon, monochrome: true, ..Default::default() }, "Test Print".into(), vec![]).expect("SDK should render monochrome image and text");
         assert!(image.image.width() > 100 && image.image.height() > 0);
         assert!(image.image.pixels().any(|p| p[0] < 128 && p[3] > 0));
     }
@@ -776,7 +835,7 @@ mod tests {
     fn image_and_text_are_individually_selectable_in_sdk_geometry_when_fixtures_supplied() {
         let (Ok(bridge), Ok(dir), Ok(icon)) = (std::env::var("DYMO_TEST_BRIDGE"), std::env::var("DYMO_TEST_TEMPLATE_DIR"), std::env::var("DYMO_TEST_IMAGE")) else { return; };
         let template = PathBuf::from(dir).join("9mm.dymo").to_string_lossy().into_owned();
-        let preview = preview_with_bridge(PathBuf::from(bridge), template, "Test".into(), icon, true, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![]).unwrap();
+        let preview = preview_with_bridge(PathBuf::from(bridge), LabelSource { template, image_path: icon, monochrome: true, ..Default::default() }, "Test".into(), vec![]).unwrap();
         let geometry = serde_json::Value::Array(preview.all_layouts.expect("SDK should provide all objects"));
         let objects = crate::canvas_layout::objects_from_snapshot(&geometry).unwrap();
         assert!(objects.iter().any(|object| object.name == "ImageObject0"));

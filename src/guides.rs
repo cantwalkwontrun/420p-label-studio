@@ -75,8 +75,8 @@ impl Guides {
     /// to a guide. The caller converts its fixed pixel tolerance to millimetres
     /// independently for each axis, giving stable behaviour at every zoom.
     /// Coordinates must already be clamped to the current printable bounds.
-    pub fn snap_position(&self, x: f64, y: f64, width: f64, height: f64,
-        canvas_width: f64, canvas_height: f64, tolerance_x: f64, tolerance_y: f64) -> (f64, f64) {
+    pub fn snap_position(&self, (x, y): (f64, f64), (width, height): (f64, f64),
+        (canvas_width, canvas_height): (f64, f64), (tolerance_x, tolerance_y): (f64, f64)) -> (f64, f64) {
         if !self.snap { return (x, y); }
         (snap_axis(x, width, canvas_width, tolerance_x, &self.vertical_mm),
          snap_axis(y, height, canvas_height, tolerance_y, &self.horizontal_mm))
@@ -164,23 +164,23 @@ mod tests {
     #[test]
     fn snap_uses_nearest_edge_or_centre_and_respects_bounds() {
         let guides = Guides { vertical_mm: vec![20.0, 30.0], horizontal_mm: vec![5.0], ..Default::default() };
-        assert_eq!(guides.snap_position(15.2, 2.9, 10.0, 4.0, 50.0, 9.0, 0.5, 0.2), (15.0, 3.0));
-        assert_eq!(guides.snap_position(29.8, 2.1, 10.0, 4.0, 50.0, 9.0, 0.3, 0.05), (30.0, 2.1));
-        assert_eq!(guides.snap_position(0.0, 0.0, 10.0, 4.0, 15.0, 9.0, 1.0, 1.0), (0.0, 1.0));
+        assert_eq!(guides.snap_position((15.2, 2.9), (10.0, 4.0), (50.0, 9.0), (0.5, 0.2)), (15.0, 3.0));
+        assert_eq!(guides.snap_position((29.8, 2.1), (10.0, 4.0), (50.0, 9.0), (0.3, 0.05)), (30.0, 2.1));
+        assert_eq!(guides.snap_position((0.0, 0.0), (10.0, 4.0), (15.0, 9.0), (1.0, 1.0)), (0.0, 1.0));
     }
     #[test]
     fn snap_can_be_disabled_and_does_not_move_oversize_objects() {
         let mut guides = Guides { vertical_mm: vec![5.0], ..Default::default() };
         guides.set_snapping(false);
-        assert_eq!(guides.snap_position(4.8, 0.0, 2.0, 2.0, 10.0, 10.0, 1.0, 1.0), (4.8, 0.0));
+        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
         guides.set_snapping(true);
-        assert_eq!(guides.snap_position(4.8, 0.0, 20.0, 2.0, 10.0, 10.0, 1.0, 1.0), (4.8, 0.0));
+        assert_eq!(guides.snap_position((4.8, 0.0), (20.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
     }
     #[test]
     fn invisible_guides_still_snap_and_empty_list_is_noop() {
         let mut guides = Guides::default();
-        assert_eq!(guides.snap_position(4.8, 0.0, 2.0, 2.0, 10.0, 10.0, 1.0, 1.0), (4.8, 0.0));
+        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
         guides.vertical_mm.push(5.0); guides.set_visible(false);
-        assert_eq!(guides.snap_position(4.8, 0.0, 2.0, 2.0, 10.0, 10.0, 1.0, 1.0), (5.0, 0.0));
+        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (5.0, 0.0));
     }
 }

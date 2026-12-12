@@ -49,12 +49,11 @@ fn object_names(bytes: &[u8]) -> Result<Vec<String>, String> {
                 }
             }
             XmlEvent::EndElement { .. } => {
-                if objects_depth.is_some_and(|list| depth == list + 2) {
-                    if let Some(name) = current_name.take() {
+                if objects_depth.is_some_and(|list| depth == list + 2)
+                    && let Some(name) = current_name.take() {
                         if names.len() >= 64 { return Err("A label can contain at most 64 objects.".into()); }
                         names.push(name);
                     }
-                }
                 if objects_depth == Some(depth) { break; }
                 depth -= 1;
             }

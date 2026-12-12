@@ -22,26 +22,25 @@ mod batch;
 mod layout_tools;
 mod canvas_layout;
 mod guides;
-#[allow(dead_code)]
 mod monochrome;
 
 enum PendingDocumentAction { New, Open(std::path::PathBuf), Exit, InstallUpdate }
 #[derive(Debug, PartialEq, Eq)]
 enum SaveState { Complete, Pending }
-struct DymoWrite { path: std::path::PathBuf, bytes: Vec<u8>, saved_key: Option<String>, continue_pending: bool, warning: Option<String> }
+struct LabelWrite { path: std::path::PathBuf, bytes: Vec<u8>, saved_key: Option<String>, continue_pending: bool, warning: Option<String> }
 struct DymoExportInputs {
     frozen: Option<(std::sync::Arc<sdk::PrintSnapshot>, Vec<serde_json::Value>)>,
-    template: String, text: String, image_path: String, native: Option<native_labels::NativeLabel>,
-    monochrome: bool, threshold: u8, width: u8, bold: bool, italic: bool, underline: bool, font: String, align: String,
+    source: sdk::LabelSource,
+    text: String,
     objects: Vec<serde_json::Value>, layout: layout_tools::LayoutState, removed: Vec<String>,
 }
 impl DymoExportInputs {
     fn render(self) -> Result<Vec<u8>, String> {
-        let Self { frozen, template, text, image_path, native, monochrome, threshold, width, bold, italic, underline, font, align, objects, layout, removed } = self;
+        let Self { frozen, source, text, objects, layout, removed } = self;
         let (snapshot, objects) = if let Some(frozen) = frozen { frozen } else {
             let preview = if layout.is_manual() {
-                sdk::preview_reconciled(template, text.clone(), image_path, monochrome, threshold, width, bold, italic, underline, font, align, objects, layout, removed, native)?.1?
-            } else { sdk::preview(template, text.clone(), image_path, monochrome, threshold, width, bold, italic, underline, font, align, objects, None, native)? };
+                sdk::preview_reconciled(source, text.clone(), objects, layout, removed)?.1?
+            } else { sdk::preview(source, text.clone(), objects)? };
             (preview.snapshot, preview.objects)
         };
         sdk::export_snapshot(&snapshot, text, objects)
@@ -56,7 +55,16 @@ impl PreviewContextTarget {
     fn name(&self) -> &str { match self { Self::PrimaryText(name) | Self::Image(name) | Self::Feature(name) | Self::TemplateObject(name) => name } }
 }
 
+#[derive(Default)]
+struct ObjectCache {
+    features: features::Features,
+    layout: layout_tools::LayoutState,
+    encoded: String,
+}
+
 struct LabelApp {
+    object_cache: std::cell::RefCell<ObjectCache>,
+    document_generation: u64,
     app_window: Option<std::sync::Arc<updater::WindowRegistration>>,
     app_update_repository: String,
     app_update_status: String,
@@ -75,7 +83,7 @@ struct LabelApp {
     app_update_startup_message: Option<String>,
     app_update_scroll_requested: bool,
     model_picture: Option<egui::TextureHandle>,
-    export_receiver: Option<std::sync::mpsc::Receiver<Result<DymoWrite, String>>>,
+    export_receiver: Option<std::sync::mpsc::Receiver<Result<LabelWrite, String>>>,
     text: String,
     width_mm: u8,
     copies: u16,
@@ -106,7 +114,7 @@ struct LabelApp {
     design_mode: bool,
     design_image: Option<egui::TextureHandle>,
     design_image_key: String,
-    design_image_receiver: Option<std::sync::mpsc::Receiver<(String, Result<image::RgbaImage, String>)>>,
+    design_image_receiver: Option<std::sync::mpsc::Receiver<image::RgbaImage>>,
     right_click_selection: Option<egui::text::CCursorRange>,
     preview_context_target: Option<PreviewContextTarget>,
     show_rulers: bool,
@@ -172,7 +180,7 @@ struct LabelApp {
 impl Default for LabelApp {
     fn default() -> Self {
         let template_path = built_in_template(9).unwrap_or_default();
-        let mut app = Self { app_window: None, app_update_repository: app_updates::DEFAULT_REPOSITORY.to_owned(), app_update_status: "Check GitHub for the latest app release.".into(), app_update_release: None, app_update_receiver: None, app_update_download: None, app_update_cancel: None, app_update_prepared: None, app_update_progress: None, app_update_install_receiver: None, app_update_restarting: false, app_update_acknowledge: None, app_update_exit_after_download: false, app_update_startup_checked: false, app_update_dismissed_version: None, app_update_startup_message: None, app_update_scroll_requested: false, model_picture: None, export_receiver: None, text: String::new(), width_mm: 9, copies: 1, service_status: "Not checked".into(), status_receiver: None, device_status: None, device_status_time: None, template_path, native_template: None, native_import_receiver: None, conversion_receiver: None, label_converter: label_conversion::Converter::default(), preview_receiver: None, preview_image: None, highres_design: None, preview_dimensions: None, printable_dimensions: None, printable_origin: None, preview_snapshot: None, preview_objects: None, all_layouts: None, empty_primary_text: None, pending_move: None, preview_paper: Color32::WHITE, preview_has_ink: false, preview_print_issue: None, preview_generation: 0, design_mode: true, design_image: None, design_image_key: String::new(), design_image_receiver: None, right_click_selection: None, preview_context_target: None, show_rulers: true, metric_units: true, show_about: false, show_preferences: false, appearance: appearance::Appearance::default(), settings_message: String::new(), association_worker: None, show_tips: false, show_layout: false, show_guides: false, fit_requested: false, features: features::Features::default(), layout: layout_tools::LayoutState::default(), guides: guides::Guides::default(), canvas: canvas_layout::CanvasInteraction::default(), known_features: Vec::new(), known_image: false, removed_objects: Vec::new(), object_layouts: Vec::new(), project_path: None, saved_disk_snapshot: None, saved_key: String::new(), pending_document_action: None, data_tools: data_tools::DataTools::default(), prepared_batch: Vec::new(), show_batch: false, batch_selected: 0, batch_preview_receiver: None, batch_preview_key: None, batch_preview_texture: None, batch_status: String::new(), allow_close: false, preview_status: "Generate a preview to see the label.".into(), preview_base_key: None, threshold_image_blank: false, image_path: String::new(), black_and_white: true, threshold: 128, preview_key: None, pending_key: None, print_receiver: None, print_cancel: None, print_status: String::new(), connected: None, bold: false, italic: false, underline: false, font: "Segoe UI".into(), fonts: vec!["Segoe UI".into(), "Arial".into(), "Calibri".into()], fonts_receiver: None, align: "Center".into(), next_status_check: std::time::Instant::now(), file_status: String::new(), observed_key: String::new(), preview_due: None, zoom: 2.0, tray: None, tray_error: None };
+        let mut app = Self { object_cache: Default::default(), document_generation: 0, app_window: None, app_update_repository: app_updates::DEFAULT_REPOSITORY.to_owned(), app_update_status: "Check GitHub for the latest app release.".into(), app_update_release: None, app_update_receiver: None, app_update_download: None, app_update_cancel: None, app_update_prepared: None, app_update_progress: None, app_update_install_receiver: None, app_update_restarting: false, app_update_acknowledge: None, app_update_exit_after_download: false, app_update_startup_checked: false, app_update_dismissed_version: None, app_update_startup_message: None, app_update_scroll_requested: false, model_picture: None, export_receiver: None, text: String::new(), width_mm: 9, copies: 1, service_status: "Not checked".into(), status_receiver: None, device_status: None, device_status_time: None, template_path, native_template: None, native_import_receiver: None, conversion_receiver: None, label_converter: label_conversion::Converter::default(), preview_receiver: None, preview_image: None, highres_design: None, preview_dimensions: None, printable_dimensions: None, printable_origin: None, preview_snapshot: None, preview_objects: None, all_layouts: None, empty_primary_text: None, pending_move: None, preview_paper: Color32::WHITE, preview_has_ink: false, preview_print_issue: None, preview_generation: 0, design_mode: true, design_image: None, design_image_key: String::new(), design_image_receiver: None, right_click_selection: None, preview_context_target: None, show_rulers: true, metric_units: true, show_about: false, show_preferences: false, appearance: appearance::Appearance::default(), settings_message: String::new(), association_worker: None, show_tips: false, show_layout: false, show_guides: false, fit_requested: false, features: features::Features::default(), layout: layout_tools::LayoutState::default(), guides: guides::Guides::default(), canvas: canvas_layout::CanvasInteraction::default(), known_features: Vec::new(), known_image: false, removed_objects: Vec::new(), object_layouts: Vec::new(), project_path: None, saved_disk_snapshot: None, saved_key: String::new(), pending_document_action: None, data_tools: data_tools::DataTools::default(), prepared_batch: Vec::new(), show_batch: false, batch_selected: 0, batch_preview_receiver: None, batch_preview_key: None, batch_preview_texture: None, batch_status: String::new(), allow_close: false, preview_status: "Generate a preview to see the label.".into(), preview_base_key: None, threshold_image_blank: false, image_path: String::new(), black_and_white: true, threshold: 128, preview_key: None, pending_key: None, print_receiver: None, print_cancel: None, print_status: String::new(), connected: None, bold: false, italic: false, underline: false, font: "Segoe UI".into(), fonts: vec!["Segoe UI".into(), "Arial".into(), "Calibri".into()], fonts_receiver: None, align: "Center".into(), next_status_check: std::time::Instant::now(), file_status: String::new(), observed_key: String::new(), preview_due: None, zoom: 2.0, tray: None, tray_error: None };
         app.saved_key = app.document_key();
         app
     }
@@ -229,11 +237,10 @@ impl LabelApp {
         if let Some(width) = status.tape_width_mm.filter(|width| *width != self.width_mm) {
             ui.colored_label(ui.visuals().warn_fg_color, format!("Detected {width} mm tape; {} mm is selected for this label.", self.width_mm));
         }
-        if let Some(time) = self.device_status_time {
-            if expanded || time.elapsed() > std::time::Duration::from_secs(60) {
+        if let Some(time) = self.device_status_time
+            && (expanded || time.elapsed() > std::time::Duration::from_secs(60)) {
                 ui.small(format!("Last status read {} seconds ago.", time.elapsed().as_secs()));
             }
-        }
     }
 
     fn start_app_update_check(&mut self) {
@@ -257,9 +264,8 @@ impl LabelApp {
             Ok(repository) => repository,
             Err(error) => { self.app_update_status = error; return; }
         };
-        if save_repository {
-            if let Err(error) = app_updates::save_repository(&repository) { self.app_update_status = error; return; }
-        }
+        if save_repository
+            && let Err(error) = app_updates::save_repository(&repository) { self.app_update_status = error; return; }
         self.app_update_repository = repository.clone();
         self.app_update_release = None;
         self.app_update_progress = None;
@@ -318,9 +324,8 @@ impl LabelApp {
             }
         });
         ui.label(&self.app_update_status);
-        if let Some(message) = &self.app_update_startup_message {
-            if message != &self.app_update_status { ui.label(message); }
-        }
+        if let Some(message) = &self.app_update_startup_message
+            && message != &self.app_update_status { ui.label(message); }
         if self.app_update_download.is_some() {
             if let Some((received, total)) = self.app_update_progress.filter(|(_, total)| *total > 0) {
                 ui.add(egui::ProgressBar::new((received as f64 / total as f64).clamp(0.0, 1.0) as f32).text(format!("{:.1} / {:.1} MB", received as f64 / 1_048_576.0, total as f64 / 1_048_576.0)));
@@ -417,6 +422,9 @@ impl LabelApp {
     fn start_dymo_write(&mut self, path: std::path::PathBuf, original: Option<Vec<u8>>, save: bool, continue_pending: bool) -> Result<(), String> {
         if self.export_receiver.is_some() || self.native_import_receiver.is_some() { return Err("Wait for the current label operation to finish before saving.".into()); }
         if !has_extension(&path, "dymo") { return Err("Choose the .dymo extension for a DYMO label.".into()); }
+        if !save && self.project_path.as_deref().is_some_and(|active| same_destination(active, &path)) {
+            return Err("Use Save to update the current DYMO label, or export to another file.".into());
+        }
         if self.canvas.is_dragging() { return Err("Finish moving the object before saving.".into()); }
         let input = self.capture_dymo_export()?;
         let saved_key = save.then(|| self.document_key());
@@ -427,7 +435,7 @@ impl LabelApp {
             let result = (|| {
                 let bytes = input.render()?;
                 let warning = write_native_label_with_warning(&path, &bytes, original.as_deref())?;
-                Ok(DymoWrite { path, bytes, saved_key, continue_pending, warning })
+                Ok(LabelWrite { path, bytes, saved_key, continue_pending, warning })
             })();
             let _ = send.send(result);
         });
@@ -441,39 +449,90 @@ impl LabelApp {
         let objects = self.features.capture_request(self.width_mm)?.as_array().cloned().unwrap_or_default();
         Ok(DymoExportInputs {
             frozen: if self.can_export() { self.preview_snapshot.clone().zip(self.preview_objects.clone()) } else { None },
-            template: self.template_path.clone(), text: self.text.clone(), image_path: self.image_path.clone(), native: self.native_template.clone(),
-            monochrome: self.black_and_white, threshold: self.threshold, width: self.width_mm, bold: self.bold, italic: self.italic, underline: self.underline,
-            font: self.font.clone(), align: self.align.clone(), objects, layout: self.layout.clone(), removed: self.removed_objects.clone(),
+            source: self.label_source(None), text: self.text.clone(),
+            objects, layout: self.layout.clone(), removed: self.removed_objects.clone(),
         })
     }
 
-    fn finish_dymo_write(&mut self, result: Result<DymoWrite, String>, ctx: &egui::Context) {
+    fn label_source(&self, fallback: Option<std::sync::mpsc::Sender<image::RgbaImage>>) -> sdk::LabelSource {
+        sdk::LabelSource {
+            template: self.template_path.clone(), image_path: self.image_path.clone(),
+            native: self.native_template.clone(), monochrome: self.black_and_white,
+            cutoff: self.threshold, width: self.width_mm, bold: self.bold, italic: self.italic,
+            underline: self.underline, font: self.font.clone(), align: self.align.clone(), fallback,
+        }
+    }
+
+    fn finish_label_write(&mut self, result: Result<LabelWrite, String>, ctx: &egui::Context) {
         self.export_receiver = None;
         match result {
             Err(error) => self.file_status = error,
             Ok(write) => {
                 if let Some(key) = write.saved_key {
+                    let format = if has_extension(&write.path, "420p") { "420P project" } else { "DYMO label" };
                     recents::record(&write.path); self.project_path = Some(write.path); self.saved_disk_snapshot = Some(write.bytes); self.saved_key = key;
                     let unchanged = self.saved_key == self.document_key();
-                    self.file_status = if unchanged { "DYMO label saved." } else { "DYMO label saved. Newer edits are still unsaved." }.into();
-                    if unchanged && write.continue_pending && write.warning.is_none() {
-                        if let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ctx); }
-                    }
+                    self.file_status = if unchanged { format!("{format} saved.") }
+                        else { format!("{format} saved. Newer edits are still unsaved.") };
+                    if unchanged && write.continue_pending && write.warning.is_none()
+                        && !self.data_tools.has_unsaved_contacts()
+                        && let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ctx); }
                 } else { self.file_status = "DYMO label exported.".into(); }
                 if let Some(warning) = write.warning { self.file_status = warning; }
             }
         }
     }
 
-    fn choose_label_save(&mut self, continue_pending: bool) -> Option<Result<SaveState, String>> {
-        if self.export_receiver.is_some() || self.native_import_receiver.is_some() { return Some(Err("Wait for the current label operation to finish before saving.".into())); }
-        let path = save_label_dialog(self.project_path.as_deref()).save_file()?;
-        Some(self.save_label_as_from_dialog(&path, continue_pending))
+    fn loses_editing_settings(&self) -> bool {
+        self.guides != guides::Guides::default() || self.layout.is_locked()
+            || self.features.has_preview_captured_datetime()
+    }
+
+    fn save_from_ui(&mut self, save_as: bool, continue_pending: bool) -> Option<Result<SaveState, String>> {
+        if self.export_receiver.is_some() || self.native_import_receiver.is_some() {
+            return Some(Err("Wait for the current label operation to finish before saving.".into()));
+        }
+        let current = !save_as && self.project_path.is_some();
+        let path = if current { self.project_path.clone()? }
+            else { save_label_dialog(self.project_path.as_deref()).save_file()? };
+        if has_extension(&path, "dymo") && self.loses_editing_settings() {
+            use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+            // Snapshot the file at picker confirmation, before the user can
+            // leave the settings dialog open while another app saves there.
+            let confirmed = if current { None } else {
+                match destination_contents(&path) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                }
+            };
+            let choice = MessageDialog::new()
+                .set_title("Keep Studio settings?")
+                .set_description("DYMO labels keep the printed design but lose guides, layout locks and automatic date capture. Save a .420p project to keep those settings? Choose No to save DYMO only.")
+                .set_buttons(MessageButtons::YesNoCancel)
+                .show();
+            match choice {
+                MessageDialogResult::Yes => {
+                    let target = rfd::FileDialog::new().add_filter("420P project", &["420p"])
+                        .set_file_name(path.with_extension("420p").file_name()?.to_string_lossy()).save_file()?;
+                    if !has_extension(&target, "420p") { return Some(Err("Choose a .420p filename to keep Studio settings.".into())); }
+                    return Some(self.save_label_as_from_dialog(&target, continue_pending));
+                }
+                MessageDialogResult::No if !current => return Some(
+                    self.start_dymo_write(path, confirmed, true, continue_pending).map(|()| SaveState::Pending)
+                ),
+                MessageDialogResult::No => {}
+                _ => return None,
+            }
+        }
+        Some(if current { self.save_label_current(continue_pending) }
+            else { self.save_label_as_from_dialog(&path, continue_pending) })
     }
 
     fn save_label_as_from_dialog(&mut self, path: &std::path::Path, continue_pending: bool) -> Result<SaveState, String> {
         if self.export_receiver.is_some() || self.native_import_receiver.is_some() { return Err("Wait for the current label operation to finish before saving.".into()); }
-        if has_extension(path, "420p") { self.save_as_from_dialog(path)?; Ok(SaveState::Complete) }
+        if has_extension(path, "420p") && self.native_template.is_some() {
+            self.start_embedded_project_write(path.to_owned(), destination_contents(path)?, continue_pending)
+        } else if has_extension(path, "420p") { self.save_as_from_dialog(path)?; Ok(SaveState::Complete) }
         else if has_extension(path, "dymo") { self.start_dymo_write(path.to_owned(), destination_contents(path)?, true, continue_pending)?; Ok(SaveState::Pending) }
         else { Err("Choose .420p for a 420P project or .dymo for a DYMO label.".into()) }
     }
@@ -481,6 +540,10 @@ impl LabelApp {
     fn save_label_current(&mut self, continue_pending: bool) -> Result<SaveState, String> {
         if self.export_receiver.is_some() || self.native_import_receiver.is_some() { return Err("Wait for the current label operation to finish before saving.".into()); }
         let path = self.project_path.clone().ok_or("Use Save as to choose a file first.")?;
+        if has_extension(&path, "420p") && self.native_template.is_some() {
+            let snapshot = self.saved_disk_snapshot.clone().ok_or("Use Save as to choose a project file.")?;
+            return self.start_embedded_project_write(path, Some(snapshot), continue_pending);
+        }
         if !has_extension(&path, "dymo") { self.save_current()?; return Ok(SaveState::Complete); }
         let original = destination_contents(&path)?;
         if original.is_none() || original != self.saved_disk_snapshot { return Err("The label file changed outside this app. Use Save as to avoid overwriting those changes.".into()); }
@@ -490,8 +553,9 @@ impl LabelApp {
 
     fn save_label_command(&mut self, save_as: bool) {
         self.file_status.clear();
-        let result = if !save_as && self.project_path.is_some() { Some(self.save_label_current(false)) } else { self.choose_label_save(false) };
-        match result { Some(Ok(SaveState::Complete)) => { if let Some(path) = &self.project_path { recents::record(path); } if self.file_status.is_empty() { self.file_status = "420P project saved.".into(); } }, Some(Err(error)) => self.file_status = error, _ => {} }
+        let result = self.save_from_ui(save_as, false);
+        match result { Some(Ok(SaveState::Complete)) => { if let Some(path) = &self.project_path { recents::record(path); }
+                if self.file_status.is_empty() { self.file_status = "420P project saved.".into(); } }, Some(Err(error)) => self.file_status = error, _ => {} }
     }
 
     fn has_print_content(&self) -> bool {
@@ -542,8 +606,13 @@ impl LabelApp {
         self.print_cancel = Some(cancel.clone()); self.print_receiver = Some(receive);
         self.print_status = format!("Checking {} labels before printing…", jobs.len());
         std::thread::spawn(move || {
+            let mut counter_history = batch::CounterHistory::default();
             let result = batch::run(&jobs, &cancel,
-                |job| sdk::preview_snapshot(snapshot.clone(), job.text.clone(), job.objects.clone()).and_then(|preview| preview.check_printable()),
+                |job| {
+                    let preview = sdk::preview_snapshot(snapshot.clone(), job.text.clone(), job.objects.clone())?;
+                    preview.check_printable()?;
+                    counter_history.check(job, &preview.counter_marks)
+                },
                 |job, _| sdk::print_snapshot(&snapshot, job.text.clone(), 1, job.objects.clone()),
                 |progress| { let _ = send.send(PrintEvent::Progress(progress)); });
             let _ = send.send(PrintEvent::BatchDone(result));
@@ -621,7 +690,7 @@ impl LabelApp {
             Action::ToggleLayoutLock => self.layout.toggle_locked(),
             Action::LayoutOrder(order) => { self.layout.move_selected(order); },
             Action::LayoutAlignObjects(alignment) => if let Err(error) = self.layout.align_selected(alignment) { self.file_status = error; },
-            Action::LayoutAlignLabel(alignment) => if self.preview_key.as_ref() == Some(&self.key()) { if let Some((width, height)) = self.printable_dimensions { if let Err(error) = self.layout.align_to_canvas(alignment, width, height) { self.file_status = error; } } },
+            Action::LayoutAlignLabel(alignment) => if self.preview_key.as_ref() == Some(&self.key()) && let Some((width, height)) = self.printable_dimensions && let Err(error) = self.layout.align_to_canvas(alignment, width, height) { self.file_status = error; },
             Action::New => self.request_document_action(PendingDocumentAction::New, ctx),
             Action::Open => if let Some(path) = open_label_dialog().pick_file() { self.request_document_action(PendingDocumentAction::Open(path), ctx); },
             Action::OpenRecent(index) => if let Some(path) = recents::load().get(index).cloned() { if path.is_file() { self.request_document_action(PendingDocumentAction::Open(path), ctx); } else { self.file_status = "That recent label is no longer available. Locate it using Open, or clear the recent list.".into(); } },
@@ -649,8 +718,9 @@ impl LabelApp {
             Action::AlignLeft => self.align = "Left".into(),
             Action::AlignCentre => self.align = "Center".into(),
             Action::AlignRight => self.align = "Right".into(),
-            Action::ZoomIn => self.zoom = (self.zoom + 1.0).min(4.0),
-            Action::ZoomOut => self.zoom = (self.zoom - 1.0).max(1.0),
+            Action::ZoomIn => self.zoom = (self.zoom.floor() + 1.0).min(4.0),
+            Action::ZoomOut if self.zoom > 1.0 => self.zoom = self.zoom.ceil() - 1.0,
+            Action::ZoomOut => {}
             Action::Zoom100 => self.zoom = 1.0,
             Action::Fit => self.fit_requested = true,
             Action::ToggleRulers => self.show_rulers = !self.show_rulers,
@@ -706,72 +776,102 @@ impl LabelApp {
         }
         state.set_undoer(undoer); state.store(ctx, id); ctx.memory_mut(|memory| memory.request_focus(id));
     }
+    // Exclude selection and transient UI state. Compare persisted object
+    // fields directly on redraw so we serialise only when content changes.
+    fn object_key(&self) -> std::cell::Ref<'_, str> {
+        let mut cache = self.object_cache.borrow_mut();
+        if !cache.features.same_contents(&self.features) || !cache.layout.same_contents(&self.layout)
+            || cache.encoded.is_empty() {
+            cache.features = self.features.clone();
+            cache.layout = self.layout.clone();
+            cache.encoded = format!("{:?}", (self.features.save_value(), self.layout.save_value()));
+        }
+        drop(cache);
+        std::cell::Ref::map(self.object_cache.borrow(), |cached| cached.encoded.as_str())
+    }
+
     fn key(&self) -> String {
-        format!("{:?}", ((&self.template_path, &self.text, &self.image_path, self.black_and_white, self.threshold, self.width_mm, self.bold, self.italic, self.underline, &self.font, &self.align, self.features.save_value()), self.layout.save_value(), &self.removed_objects, self.native_template.as_ref().map(|n| &n.key)))
+        self.render_key(Some(self.threshold))
     }
     fn threshold_base_key(&self) -> String {
-        format!("{:?}", ((&self.template_path, &self.text, &self.image_path, self.black_and_white, self.width_mm, self.bold, self.italic, self.underline, &self.font, &self.align, self.features.save_value()), self.layout.save_value(), &self.removed_objects))
+        self.render_key(None)
+    }
+    fn render_key(&self, threshold: Option<u8>) -> String {
+        format!("{:?}{}", ((&self.template_path, &self.text, &self.image_path, self.black_and_white,
+            threshold, self.width_mm, self.bold, self.italic, self.underline, &self.font, &self.align),
+            &self.removed_objects, self.native_template.as_ref().map(|n| &n.key)), self.object_key())
     }
     fn keep_preview_during_threshold_change(&self) -> bool {
         !self.image_path.is_empty() && self.preview_image.is_some() && self.preview_base_key.as_ref() == Some(&self.threshold_base_key())
     }
     fn document_key(&self) -> String { format!("{:?}", (self.key(), self.guides.save_value())) }
-    fn start_preview(&mut self) {
+    fn start_preview(&mut self, ctx: &egui::Context) {
         self.invalidate_batch_preview();
         let key = self.key();
         let objects = match self.features.capture_request(self.width_mm) {
             Ok(value) => value.as_array().cloned().unwrap_or_default(),
             Err(error) => { self.preview_key = None; self.preview_image = None; self.highres_design = None; self.preview_dimensions = None; self.printable_dimensions = None; self.printable_origin = None; self.preview_snapshot = None; self.preview_objects = None; self.all_layouts = None; self.empty_primary_text = None; self.pending_move = None; self.object_layouts.clear(); self.preview_status = error; self.preview_due = None; return; }
         };
-        let image_key = format!("{:?}", (&self.image_path, self.black_and_white, self.threshold));
-        {
-            self.design_image_key = image_key.clone();
-            self.design_image = None;
-            self.design_image_receiver = None;
-            if !self.image_path.trim().is_empty() {
+        self.design_image_key = format!("{:?}", (&self.image_path, self.black_and_white, self.threshold));
+        self.design_image = None;
+        self.design_image_receiver = None;
+        let fallback = (!self.image_path.trim().is_empty() && self.native_template.is_none()
+            && self.features.is_empty() && !self.layout.is_manual()).then(|| {
                 let (send, receive) = std::sync::mpsc::channel();
                 self.design_image_receiver = Some(receive);
-                let path = self.image_path.clone();
-                let (monochrome, threshold) = (self.black_and_white, self.threshold);
-                std::thread::spawn(move || {
-                    let result = sdk::prepare_image(&path, monochrome, threshold).map(|mut image| {
-                        if monochrome {
-                            for pixel in image.pixels_mut() {
-                                if pixel[0] == 255 { pixel[3] = 0; }
-                            }
-                        }
-                        image
-                    });
-                    let _ = send.send((image_key, result));
-                });
-            }
-        }
+                send
+            });
+        let source = self.label_source(fallback);
         let (send, receive) = std::sync::mpsc::channel();
         self.preview_receiver = Some(receive); self.preview_key = None;
         if self.pending_move.is_none() && !self.keep_preview_during_threshold_change() { self.preview_image = None; self.highres_design = None; self.preview_dimensions = None; self.printable_dimensions = None; self.printable_origin = None; self.all_layouts = None; self.empty_primary_text = None; }
         self.preview_snapshot = None; self.preview_objects = None;
         self.preview_status = if self.keep_preview_during_threshold_change() { "Updating image threshold… Previous preview shown.".into() } else { "Generating preview…".into() }; self.pending_key = Some(key); self.preview_due = None;
-        let (template, text, image_path) = (self.template_path.clone(), self.text.clone(), self.image_path.clone());
-        let native = self.native_template.clone();
-        let (black_and_white, threshold, width, bold, italic) = (self.black_and_white, self.threshold, self.width_mm, self.bold, self.italic);
-        let (underline, font, align) = (self.underline, self.font.clone(), self.align.clone());
+        let text = self.text.clone();
         let layout = self.layout.clone();
         let removed = self.removed_objects.clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = if layout.is_manual() {
-                sdk::preview_reconciled(template, text, image_path, black_and_white, threshold, width, bold, italic, underline, font, align, objects, layout, removed, native)
+                sdk::preview_reconciled(source, text, objects, layout, removed)
                     .map(|(layout, preview)| PreviewAttempt { layout: Some(layout), preview })
             } else {
-                sdk::preview(template, text, image_path, black_and_white, threshold, width, bold, italic, underline, font, align, objects, None, native)
+                sdk::preview(source, text, objects)
                     .map(|preview| PreviewAttempt { layout: None, preview: Ok(preview) })
             };
             let _ = send.send(result);
+            ctx.request_repaint();
         });
     }
+    // Embedded DYMO projects can contain several MiB of artwork. Reopening
+    // the staged file decodes and validates all of it. Share the export worker
+    // lifecycle so typing can continue and restart still waits for verification.
+    fn start_embedded_project_write(&mut self, path: std::path::PathBuf, original: Option<Vec<u8>>,
+        continue_pending: bool) -> Result<SaveState, String> {
+        let bytes = self.project_bytes()?;
+        let saved_key = Some(self.document_key());
+        let (send, receive) = std::sync::mpsc::channel();
+        self.export_receiver = Some(receive);
+        self.file_status = "Saving 420P project…".into();
+        std::thread::spawn(move || {
+            let result = project_io::write_checked_with_warning(&path, &bytes, original.as_deref(), Self::verify_project)
+                .map(|warning| LabelWrite { path, bytes, saved_key, continue_pending, warning });
+            let _ = send.send(result);
+        });
+        Ok(SaveState::Pending)
+    }
+
+    fn verify_project(staged: &std::path::Path) -> Result<(), String> {
+        Self::default().load_project(staged)
+            .map_err(|error| format!("The project could not be reopened. The existing file was kept. {error}"))
+    }
+
     fn project_bytes(&self) -> Result<Vec<u8>, String> {
         let objects = self.features.project_value()?;
+        let pending: Vec<_> = self.removed_objects.iter()
+            .filter(|name| self.layout.contains(name)).collect();
         let template = if built_in_template(self.width_mm).as_ref() == Some(&self.template_path) { format!("builtin:{}", self.width_mm) } else { self.template_path.clone() };
-        let value = serde_json::json!({"version":if self.native_template.is_some() {2} else {1},"text":self.text,"width":self.width_mm,"template":template,"image":self.image_path,"monochrome":self.black_and_white,"threshold":self.threshold,"bold":self.bold,"italic":self.italic,"underline":self.underline,"font":self.font,"align":self.align,"objects":objects,"layout":self.layout.save_value(),"guides":self.guides.save_value(),"pendingLayoutRemovals":self.removed_objects,"nativeTemplate":self.native_template.as_ref().map(|n| n.value())});
+        let value = serde_json::json!({"version":if self.native_template.is_some() {2} else {1},"text":self.text,"width":self.width_mm,"template":template,"image":self.image_path,"monochrome":self.black_and_white,"threshold":self.threshold,"bold":self.bold,"italic":self.italic,"underline":self.underline,"font":self.font,"align":self.align,"objects":objects,"layout":self.layout.save_value(),"guides":self.guides.save_value(),"pendingLayoutRemovals":pending,"nativeTemplate":self.native_template.as_ref().map(|n| n.value())});
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         if bytes.len() > project_io::PROJECT_LIMIT { return Err("The project exceeds the 24 MiB limit.".into()); }
         Ok(bytes)
@@ -795,7 +895,7 @@ impl LabelApp {
         if destination_contents(path)? != previous {
             return Err("The label file changed while preparing the save. Choose another file to avoid overwriting those changes.".into());
         }
-        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, previous.as_deref(), |_| Ok(()))? { self.file_status = warning; }
+        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, previous.as_deref(), Self::verify_project)? { self.file_status = warning; }
         self.project_path = Some(path.to_owned());
         self.saved_disk_snapshot = Some(bytes);
         self.saved_key = self.document_key();
@@ -807,7 +907,7 @@ impl LabelApp {
         let current = project_io::read_label(path).map_err(|e| format!("Could not read the existing label: {e}"))?;
         if self.saved_disk_snapshot.as_ref() != Some(&current) { return Err("The label file changed outside this app. Use Save as to avoid overwriting those changes.".into()); }
         let bytes = self.project_bytes()?;
-        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, Some(&current), |_| Ok(()))? { self.file_status = warning; }
+        if let Some(warning) = project_io::write_checked_with_warning(path, &bytes, Some(&current), Self::verify_project)? { self.file_status = warning; }
         self.saved_disk_snapshot = Some(bytes);
         self.saved_key = self.document_key();
         Ok(())
@@ -822,7 +922,6 @@ impl LabelApp {
             self.app_update_status = "Cancelling the download before closing…".into(); return;
         }
         let closing = matches!(action, PendingDocumentAction::Exit | PendingDocumentAction::InstallUpdate);
-        if closing && self.export_receiver.is_some() { self.file_status = "Wait for the DYMO label export to finish before closing or restarting.".into(); return; }
         if closing && self.print_receiver.is_some() {
             self.print_status = "Wait for the current print job to finish, or cancel remaining labels, before exiting.".into();
             return;
@@ -832,6 +931,7 @@ impl LabelApp {
         else { self.perform_document_action(action, ctx); }
     }
     fn reset_document_views(&mut self) {
+        self.document_generation = self.document_generation.wrapping_add(1);
         self.invalidate_batch_preview();
         self.prepared_batch.clear();
         self.batch_selected = 0;
@@ -854,7 +954,7 @@ impl LabelApp {
         self.right_click_selection = None;
         self.canvas.cancel();
         self.design_image = None;
-        self.design_image_key.clear();
+        self.design_image_key.clear(); self.design_image_receiver = None;
         self.preview_base_key = None;
         self.preview_has_ink = false;
         self.preview_print_issue = None;
@@ -888,7 +988,6 @@ impl LabelApp {
             }
             PendingDocumentAction::Exit => {
                 if self.app_update_download.is_some() { self.request_document_action(PendingDocumentAction::Exit, ctx); return; }
-                if self.export_receiver.is_some() { self.file_status = "Wait for the DYMO label export to finish before exiting.".into(); return; }
                 // The unsaved-changes dialogue is non-modal: printing may have
                 // started since the exit request. Recheck at the final gate.
                 if self.print_receiver.is_some() {
@@ -936,12 +1035,14 @@ impl LabelApp {
         let mut pending_removals = Vec::new();
         if let Some(value) = v.get("pendingLayoutRemovals") {
             let rows = value.as_array().ok_or("Invalid pending layout removals.")?;
-            if rows.len() > 64 { return Err("Too many pending layout removals.".into()); }
+            // Older builds accumulated redundant entries while an object
+            // was invalid. Only retained layout identities can need removal.
+            let mut seen = std::collections::HashSet::new();
             for row in rows {
                 let name = row.as_str().ok_or("Invalid pending layout removal.")?;
                 let extra = name.strip_prefix("Extra").and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| n > 0 && format!("Extra{n}") == name);
-                if (!extra && name != "ImageObject0") || pending_removals.iter().any(|old: &String| old.eq_ignore_ascii_case(name)) { return Err("Invalid pending layout removal.".into()); }
-                pending_removals.push(name.to_owned());
+                if (!extra && name != "ImageObject0") || !seen.insert(name) { return Err("Invalid pending layout removal.".into()); }
+                if layout.contains(name) { pending_removals.push(name.to_owned()); }
             }
         }
         let layout_value = layout.save_value();
@@ -1043,17 +1144,16 @@ impl LabelApp {
                 } else if let PreviewContextTarget::Feature(name) = &target {
                     if ui.button("Edit object in sidebar").clicked() { self.features.select_by_name(name); ui.close(); }
                 } else if matches!(&target, PreviewContextTarget::Image(_)) {
-                    ui.checkbox(&mut self.black_and_white, "Convert image to black and white");
+                    ui.checkbox(&mut self.black_and_white, "Black and white");
                 }
                 let removable = !matches!(&target, PreviewContextTarget::TemplateObject(_)) && !self.layout.is_locked();
                 if ui.add_enabled(removable, egui::Button::new("Delete object")).clicked() { self.delete_preview_target(&target); ui.close(); }
                 ui.separator();
-                if !self.layout.is_manual() {
-                    if ui.add_enabled(!self.layout.is_locked() && self.preview_key.as_ref() == Some(&self.key()), egui::Button::new("Enable manual layout")).clicked() {
+                if !self.layout.is_manual()
+                    && ui.add_enabled(!self.layout.is_locked() && self.preview_key.as_ref() == Some(&self.key()), egui::Button::new("Enable manual layout")).clicked() {
                         if let Some(snapshot) = &self.all_layouts { match self.layout.enable_manual(snapshot) { Ok(()) => { self.layout.select_only(target.name()); self.design_mode = false; }, Err(error) => self.file_status = error } }
                         ui.close();
                     }
-                }
                 for (label, order) in [("Bring to front", layout_tools::Order::Front), ("Bring forward", layout_tools::Order::Forward), ("Send backward", layout_tools::Order::Backward), ("Send to back", layout_tools::Order::Back)] {
                     if ui.add_enabled(self.layout.can_order(), egui::Button::new(label)).clicked() { self.layout.move_selected(order); ui.close(); }
                 }
@@ -1133,7 +1233,7 @@ impl LabelApp {
                     if ui.selectable_value(&mut self.align, value.to_owned(), display).clicked() { ui.close(); }
                 }
             });
-            if !self.image_path.is_empty() && ui.button("Remove image").clicked() { self.image_path.clear(); ui.close(); }
+            if !self.image_path.is_empty() && ui.add_enabled(!self.layout.is_locked(), egui::Button::new("Remove image")).clicked() { self.image_path.clear(); ui.close(); }
             if ui.button("Object layout…").clicked() { self.show_layout = true; ui.close(); }
         });
     }
@@ -1201,7 +1301,7 @@ impl LabelApp {
             }
             self.poll_app_update_download(ui.ctx());
             let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
-            if let Some(path) = dropped.first().filter(|_| dropped.len() == 1) { if startup_label_path([path.clone().into_os_string()]).is_some() { self.request_document_action(PendingDocumentAction::Open(path.clone()), ui.ctx()); } }
+            if let Some(path) = dropped.first().filter(|_| dropped.len() == 1) && startup_label_path([path.clone().into_os_string()]).is_some() { self.request_document_action(PendingDocumentAction::Open(path.clone()), ui.ctx()); }
             if self.pending_document_action.is_none() {
                 let action = ui.input_mut(|input| {
                     if input.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::S) { Some(toolbar::Action::SaveAs) }
@@ -1223,8 +1323,8 @@ impl LabelApp {
             }
             if let Some(receiver) = &self.export_receiver {
                 match receiver.try_recv() {
-                    Ok(result) => self.finish_dymo_write(result, ui.ctx()),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.file_status = "Export stopped unexpectedly. Check the destination before retrying.".into(); self.export_receiver = None; }
+                    Ok(result) => self.finish_label_write(result, ui.ctx()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.file_status = "Saving or exporting stopped unexpectedly. Check the destination before retrying.".into(); self.export_receiver = None; }
                     Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)),
                 }
             }
@@ -1301,7 +1401,7 @@ impl LabelApp {
                                 let [r, g, b, a] = preview.paper.0;
                                 self.preview_paper = if a == 0 { Color32::WHITE } else { Color32::from_rgb(r, g, b) };
                             }
-                            self.preview_has_ink = sdk::image_has_ink(&image, preview.paper);
+                            self.preview_has_ink = preview.has_ink;
                             self.preview_print_issue = preview.print_issue;
                             let size = [image.width() as usize, image.height() as usize];
                             let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
@@ -1341,14 +1441,14 @@ impl LabelApp {
             }
             if let Some(receiver) = &self.design_image_receiver {
                 match receiver.try_recv() {
-                    Ok((key, Ok(image))) => {
-                        if key == self.design_image_key {
+                    Ok(image) => {
+                        if self.highres_design.is_none() {
                             let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw());
                             self.design_image = Some(ui.ctx().load_texture("design-image", pixels, egui::TextureOptions::LINEAR));
                         }
                         self.design_image_receiver = None;
                     }
-                    Ok((_, Err(_))) | Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.design_image_receiver = None; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.design_image_receiver = None; }
                     Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)),
                 }
             }
@@ -1366,83 +1466,96 @@ impl LabelApp {
                 ui.ctx().request_repaint_after(self.next_status_check.saturating_duration_since(std::time::Instant::now()));
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::new().inner_margin(20).show(ui, |ui| {
+            egui::Frame::new().inner_margin(16).show(ui, |ui| {
             let toolbar_state = self.toolbar_state(ui.ctx());
             if let Some(action) = toolbar::menu_bar(ui, &toolbar_state) { self.toolbar_action(action, ui.ctx()); }
-            ui.add_space(8.0);
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new(branding::APP_NAME).size(24.0).strong());
-                ui.add_space(16.0);
-                let colour = match self.connected { Some(true) => Color32::from_rgb(54, 188, 106), Some(false) => Color32::from_rgb(224, 76, 76), None => Color32::from_gray(140) };
-                let (circle, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                ui.painter().circle_filled(circle.center(), 5.0, colour);
-                ui.label(&self.service_status).on_hover_ui(|ui| self.device_status_ui(ui, true));
-                if ui.add_enabled(self.status_receiver.is_none() && self.print_receiver.is_none(), egui::Button::new("Refresh")).on_hover_text("Read the printer connection, battery and cassette status").clicked() {
+                ui.heading(RichText::new(branding::APP_NAME).size(23.0).strong());
+                ui.add_space(6.0);
+                egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(15)
+                    .inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let colour = match self.connected {
+                                Some(true) => Color32::from_rgb(39, 184, 120),
+                                Some(false) => Color32::from_rgb(227, 100, 94),
+                                None => Color32::GRAY,
+                            };
+                            let (circle, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                            ui.painter().circle_filled(circle.center(), 4.0, colour);
+                            ui.label(&self.service_status);
+                        });
+                    }).response.on_hover_ui(|ui| self.device_status_ui(ui, true));
+                if ui.add_enabled(self.status_receiver.is_none() && self.print_receiver.is_none(), egui::Button::new("Refresh").frame_when_inactive(false)).on_hover_text("Read the printer connection, battery and cassette status").clicked() {
                     self.service_status = "Checking…".into();
                     self.start_status_check();
+                    ui.ctx().request_repaint();
                 }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Open saved label…").clicked() {
-                    if let Some(path) = open_label_dialog().pick_file() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.tray.is_some() && ui.button("Minimise to tray").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    if ui.button("Save as…").clicked() { self.save_label_command(true); }
+                    if ui.button("Open…").clicked() && let Some(path) = open_label_dialog().pick_file() {
                         self.request_document_action(PendingDocumentAction::Open(path), ui.ctx());
                     }
-                }
-                if ui.button("Save label as…").clicked() {
-                    self.save_label_command(true);
-                }
-                if self.tray.is_some() && ui.button("Minimise to tray").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
-                ui.label(&self.file_status);
+                });
             });
+            if !self.file_status.is_empty() { ui.label(&self.file_status); }
             if let Some(error) = &self.tray_error { ui.label(format!("Notification area unavailable: {error}")); }
             self.device_status_ui(ui, false);
-            ui.add_space(14.0);
-            let sidebar_width = (ui.available_width() * 0.29).clamp(225.0, 300.0);
+            ui.add_space(6.0);
+            let sidebar_width = (ui.available_width() * 0.27).clamp(244.0, 296.0);
             ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(42.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(48.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 if let Some(action) = toolbar::object_rail(ui) { self.toolbar_action(action, ui.ctx()); }
             });
             ui.allocate_ui_with_layout(Vec2::new(sidebar_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(16).show(ui, |ui| {
-            ui.set_min_width((sidebar_width - 32.0).max(0.0));
+            appearance::panel(ui, 12).show(ui, |ui| {
+            ui.set_width(sidebar_width - 26.0);
             ui.strong("Tape width");
-            ui.horizontal_wrapped(|ui| {
-                for width in [6, 9, 12, 19] {
-                    if ui.selectable_value(&mut self.width_mm, width, tape_width_label(width)).changed() {
+            let cell_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            for row in [[6, 9], [12, 19]] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    for width in row {
+                        let selected = self.width_mm == width;
+                        let button = egui::Button::new(tape_width_label(width)).selected(selected)
+                            .min_size(Vec2::new(cell_width, 32.0));
+                        if !ui.add(button).clicked() || selected { continue; }
+                        self.width_mm = width;
                         if let Some(native) = &self.native_template { self.width_mm = native.width; self.file_status = "This DYMO label retains its original tape width. Choose a different template to start a resized label.".into(); continue; }
                         self.template_path = built_in_template(width).unwrap_or_default();
                         self.native_template = None;
                         self.preview_image = None;
                         self.preview_key = None;
                     }
-                }
-            });
-            ui.add_space(8.0);
+                });
+            }
+            ui.separator();
             ui.strong("Template");
             let template_name = std::path::Path::new(&self.template_path).file_name().and_then(|name| name.to_str()).unwrap_or("No template selected");
-            ui.label(template_name).on_hover_text(&self.template_path);
-            ui.collapsing("Choose a different template", |ui| {
-                if ui.add(egui::TextEdit::singleline(&mut self.template_path).desired_width(ui.available_width())).changed() { self.native_template = None; }
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("DYMO labels", &["dymo", "label"]).pick_file() { self.template_path = path.to_string_lossy().into_owned(); self.native_template = None; }
-                }
+            ui.add(egui::Label::new(template_name).truncate()).on_hover_text(&self.template_path);
+            ui.collapsing("Change template", |ui| {
+                if ui.add(egui::TextEdit::singleline(&mut self.template_path).id_salt(("template-path", self.document_generation)).desired_width(ui.available_width())).changed() { self.native_template = None; }
+                if ui.button("Browse…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("DYMO labels", &["dymo", "label"]).pick_file() { self.template_path = path.to_string_lossy().into_owned(); self.native_template = None; }
             });
-            ui.add_space(8.0);
+            ui.separator();
             ui.strong("Image");
             ui.horizontal(|ui| {
-                if ui.button("Choose…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg"]).pick_file() { self.image_path = path.to_string_lossy().into_owned(); }
-                }
-                if !self.image_path.is_empty() && ui.button("Remove").clicked() { self.image_path.clear(); }
+                if ui.button("Choose…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg"]).pick_file() { self.image_path = path.to_string_lossy().into_owned(); }
+                if !self.image_path.is_empty() && ui.add_enabled(!self.layout.is_locked(), egui::Button::new("Remove")).clicked() { self.image_path.clear(); }
             });
             if !self.image_path.is_empty() {
                 let image_name = std::path::Path::new(&self.image_path).file_name().and_then(|name| name.to_str()).unwrap_or("Selected image");
-                ui.label(image_name).on_hover_text(&self.image_path);
-                ui.checkbox(&mut self.black_and_white, "Convert image to black and white");
-                if self.black_and_white { ui.add(egui::Slider::new(&mut self.threshold, 1..=254).text("Image threshold")); }
+                ui.add(egui::Label::new(image_name).truncate()).on_hover_text(&self.image_path);
+                ui.checkbox(&mut self.black_and_white, "Black and white");
+                if self.black_and_white {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 134.0).max(60.0);
+                    ui.add(egui::Slider::new(&mut self.threshold, 1..=254).text("Threshold"));
+                }
                 if self.black_and_white && self.preview_key.as_ref() == Some(&self.key()) && self.threshold_image_blank {
                     ui.label(RichText::new("No black pixels at this threshold. Increase it to reveal darker parts of the image.").small().color(ui.visuals().warn_fg_color));
                 }
@@ -1451,20 +1564,21 @@ impl LabelApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.strong("Objects");
-                self.features.ui(ui, self.width_mm);
+                self.features.ui(ui, self.width_mm, self.document_generation, self.layout.is_locked());
             }
-            ui.add_space(8.0);
-            if ui.add_enabled(self.preview_receiver.is_none() && !self.template_path.trim().is_empty(), egui::Button::new("Generate DYMO preview")).clicked() {
-                self.start_preview();
+            ui.separator();
+            if ui.add_enabled(self.preview_receiver.is_none() && !self.template_path.trim().is_empty(), egui::Button::new("Refresh preview").min_size(Vec2::new(ui.available_width(), 32.0))).clicked() {
+                self.start_preview(ui.ctx());
             }
             });
             });
-            ui.add_space(14.0);
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width().max(0.0), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            appearance::panel(ui, 12).show(ui, |ui| {
             formatting_controls(ui, &mut self.bold, &mut self.italic, &mut self.underline, &mut self.font, &self.fonts, &mut self.align);
-            ui.label(RichText::new("Edit text above; drag objects on the label preview below.").small().weak());
-            egui::Frame::new().fill(ui.visuals().widgets.inactive.bg_fill).corner_radius(8).inner_margin(22).show(ui, |ui| {
-                egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, Color32::from_gray(160))).inner_margin(8).show(ui, |ui| {
+            ui.add_space(2.0);
+            egui::Frame::new().fill(Color32::WHITE).corner_radius(5)
+                .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+                .inner_margin(8).show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(Color32::BLACK);
                 ui.visuals_mut().text_cursor.stroke = egui::Stroke::new(2.0, Color32::BLACK);
                 let text_id = egui::Id::new("label-text-editor");
@@ -1475,84 +1589,84 @@ impl LabelApp {
                 }
                 let response = ui.add_sized([ui.available_width(), 64.0], egui::TextEdit::multiline(&mut self.text)
                     .id(text_id)
-                    .hint_text("Type your label here")
+                    .desired_rows(2)
+                    .hint_text(RichText::new("Type your label here").color(Color32::from_gray(99)))
                     .font(egui::FontId::proportional(20.0))
                     .horizontal_align(match self.align.as_str() { "Left" => egui::Align::Min, "Right" => egui::Align::Max, _ => egui::Align::Center })
                     .vertical_align(egui::Align::Center)
                     .frame(egui::Frame::NONE)
                     .char_limit(500));
-                if response.secondary_clicked() {
-                    if let (Some(selection), Some(mut state)) = (self.right_click_selection.take(), egui::text_edit::TextEditState::load(ui.ctx(), text_id)) {
+                if response.secondary_clicked()
+                    && let (Some(selection), Some(mut state)) = (self.right_click_selection.take(), egui::text_edit::TextEditState::load(ui.ctx(), text_id)) {
                         state.cursor.set_char_range(Some(selection));
                         state.store(ui.ctx(), text_id);
                     }
-                }
                 self.text_context_menu(&response);
                 });
             });
-            ui.add_space(12.0);
-            ui.strong("Label preview");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.design_mode, true, "Smooth design");
-                ui.selectable_value(&mut self.design_mode, false, "DYMO print preview");
-            });
-            let preview_width = self.preview_image.as_ref().map(|image| image.size_vec2().x).unwrap_or(169.0);
+            ui.add_space(1.0);
+            appearance::panel(ui, 12).show(ui, |ui| {
+            let source_size = self.preview_image.as_ref().map(|image| image.size_vec2()).unwrap_or(Vec2::new(169.0, 38.0));
+            let margin = if self.show_rulers && self.preview_dimensions.is_some() { Vec2::new(36.0, 22.0) } else { Vec2::ZERO };
             let available_width = ui.available_width();
-            let mut zoom_changed = false;
+            let mut recentre = self.fit_requested;
             if self.fit_requested {
-                self.zoom = ((available_width - 36.0).max(20.0) / preview_width).clamp(0.25, 4.0);
+                self.zoom = ((available_width - margin.x).max(1.0) / source_size.x).min(4.0);
                 self.fit_requested = false;
-                zoom_changed = true;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 7.0;
+                let compact = available_width < 440.0;
+                ui.selectable_value(&mut self.design_mode, true, if compact { "Design" } else { "Smooth design" })
+                    .on_hover_text("Smooth design at high resolution");
+                ui.selectable_value(&mut self.design_mode, false, if compact { "Print preview" } else { "DYMO print preview" })
+                    .on_hover_text("Preview at DYMO printer resolution");
+                let space = ui.available_size_before_wrap().x - 4.0 * 38.0 - 16.0;
+                if space > 0.0 { ui.add_space(space); }
                 for zoom in [1.0_f32, 2.0, 3.0, 4.0] {
-                    if ui.selectable_value(&mut self.zoom, zoom, format!("{}×", zoom as u8)).changed() {
-                        zoom_changed = true;
+                    let button = egui::Button::selectable(self.zoom == zoom, format!("{}×", zoom as u8))
+                        .min_size(Vec2::new(38.0, 28.0));
+                    if ui.add(button).clicked() {
+                        self.zoom = zoom;
+                        recentre = true;
                     }
                 }
             });
-            ui.label(&self.preview_status);
-            if let Some((length, width)) = self.preview_dimensions {
-                if self.metric_units { ui.label(format!("SDK canvas: {length:.1} × {width:.1} mm · label width: {} · cut length may differ", tape_width_label(self.width_mm))); }
-                else { ui.label(format!("SDK canvas: {:.2} × {:.2} in · label width: {} · cut length may differ", length / 25.4, width / 25.4, tape_width_label(self.width_mm))); }
-            } else {
-                ui.label("Label dimensions will appear when the DYMO preview is ready.");
-            }
-            if self.design_mode {
-                if self.highres_design.is_some() { ui.label("High-resolution SDK design; check DYMO print preview for printer-resolution output."); }
-                else if self.uses_sdk_geometry() { ui.label("Showing the complete printer-resolution preview."); }
-                else {
-                    ui.label("Approximate design: check fonts, layout and template objects in DYMO print preview.");
-                    if !self.features.is_empty() { ui.label("Additional objects appear in DYMO print preview. Switch to it to move objects accurately."); }
-                }
-            }
-            for layout in &self.object_layouts {
-                let name = layout["Name"].as_str().unwrap_or("Object");
-                let kind = layout["Kind"].as_str().unwrap_or("object");
-                if let (Some(x), Some(y), Some(width), Some(height)) = (layout["Xmm"].as_f64(), layout["Ymm"].as_f64(), layout["WidthMm"].as_f64(), layout["HeightMm"].as_f64()) {
-                    let scale = if self.metric_units { 1.0 } else { 25.4 };
-                    let unit = if self.metric_units { "mm" } else { "in" };
-                    ui.label(RichText::new(format!("{kind} {name}: position {:.2}, {:.2}; size {:.2} × {:.2} {unit}", x / scale, y / scale, width / scale, height / scale)).small());
-                }
-            }
-            ui.scope(|ui| {
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            ui.style_mut().always_scroll_the_only_direction = true;
-            let mut scroll = egui::ScrollArea::horizontal().id_salt("label-preview-scroll").max_width(available_width)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-            if zoom_changed { scroll = scroll.horizontal_scroll_offset(((preview_width * self.zoom + if self.preview_dimensions.is_some() { 36.0 } else { 0.0 } - available_width) / 2.0).max(0.0)); }
-            scroll.show(ui, |ui| {
-            let source_size = self.preview_image.as_ref().map(|image| image.size_vec2()).unwrap_or(Vec2::new(169.0, 38.0));
             let size = source_size * self.zoom;
-            let margin = if self.show_rulers && self.preview_dimensions.is_some() { Vec2::new(36.0, 22.0) } else { Vec2::ZERO };
-            let (outer_rect, preview_response) = ui.allocate_exact_size(size + margin, egui::Sense::click_and_drag());
+            // Preserve wheel panning between frames. Re-centre on changes
+            // from the View menu, the zoom buttons or a resized window.
+            let view = (self.zoom, available_width, margin.x);
+            let view_id = ui.id().with("preview-viewport");
+            recentre |= ui.ctx().data_mut(|data| {
+                if data.get_temp(view_id) == Some(view) { return false; }
+                data.insert_temp(view_id, view);
+                true
+            });
+            let canvas_size = Vec2::new(available_width, (size.y + margin.y + 24.0).max(140.0));
+            let canvas = egui::Rect::from_min_size(ui.next_widget_position(), canvas_size);
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("test-workspace-rect"), canvas));
+            ui.painter().rect_filled(canvas, 6.0, ui.visuals().extreme_bg_color);
+            ui.scope(|ui| {
+                ui.set_min_size(canvas_size);
+                ui.add_space((canvas_size.y - size.y - margin.y) / 2.0);
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.style_mut().always_scroll_the_only_direction = true;
+                let mut scroll = egui::ScrollArea::horizontal().id_salt("label-preview-scroll").max_width(available_width)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if recentre { scroll = scroll.horizontal_scroll_offset(((size.x + margin.x - available_width) / 2.0).max(0.0)); }
+                scroll.show(ui, |ui| {
+            let (space, _) = ui.allocate_exact_size(Vec2::new(available_width.max(size.x + margin.x), size.y + margin.y), egui::Sense::hover());
+            let outer_rect = egui::Rect::from_center_size(space.center(), size + margin);
+            let preview_response = ui.interact(outer_rect, ui.id().with("label-surface"), egui::Sense::click_and_drag());
             let rect = egui::Rect::from_min_size(outer_rect.min + margin, size);
             #[cfg(test)]
             ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("test-label-preview-rect"), rect));
-            if self.show_rulers { if let Some((length, width)) = self.preview_dimensions { draw_rulers(ui, rect, length, width, self.metric_units); } }
+            if self.show_rulers && let Some((length, width)) = self.preview_dimensions { draw_rulers(ui, rect, length, width, self.metric_units); }
             self.preview_context_menu(&preview_response, rect);
-            if self.design_mode && self.highres_design.is_some() {
-                let image = self.highres_design.as_ref().unwrap();
+            if self.design_mode && let Some(image) = &self.highres_design {
                 ui.painter().image(image.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
             } else if self.design_mode && self.native_template.is_none() && !self.uses_sdk_geometry() {
                 let painter = ui.painter().with_clip_rect(rect);
@@ -1608,8 +1722,8 @@ impl LabelApp {
             );
             }
             if self.preview_key.as_ref() == Some(&self.key()) {
-                if let (Some((label_width, label_height)), Some((origin_x, origin_y)), Some((print_width, print_height)), Some(snapshot)) = (self.preview_dimensions, self.printable_origin, self.printable_dimensions, self.all_layouts.as_ref()) {
-                    if label_width > 0.0 && label_height > 0.0 && origin_x + print_width <= label_width + 0.15 && origin_y + print_height <= label_height + 0.15 {
+                if let (Some((label_width, label_height)), Some((origin_x, origin_y)), Some((print_width, print_height)), Some(snapshot)) = (self.preview_dimensions, self.printable_origin, self.printable_dimensions, self.all_layouts.as_ref())
+                    && label_width > 0.0 && label_height > 0.0 && origin_x + print_width <= label_width + 0.15 && origin_y + print_height <= label_height + 0.15 {
                         let bounds = egui::Rect::from_min_max(
                             egui::pos2(rect.left() + rect.width() * (origin_x / label_width) as f32, rect.top() + rect.height() * (origin_y / label_height) as f32),
                             egui::pos2(rect.left() + rect.width() * ((origin_x + print_width) / label_width) as f32, rect.top() + rect.height() * ((origin_y + print_height) / label_height) as f32));
@@ -1618,25 +1732,20 @@ impl LabelApp {
                             if let Some(empty) = &self.empty_primary_text { objects.retain(|object| !object.name.eq_ignore_ascii_case(empty)); }
                             let surface = canvas_layout::Surface { rect: bounds, width_mm: print_width, height_mm: print_height };
                             let image = if self.design_mode { self.highres_design.as_ref().or(self.preview_image.as_ref()) } else { self.preview_image.as_ref() }.map(|texture| (rect, texture.id(), self.preview_paper));
-                            let action = self.canvas.show(ui, &preview_response, surface, &objects, &self.layout.selected_names(), self.layout.is_locked(), &self.guides, image);
+                            let action = self.canvas.show(ui, &preview_response, canvas_layout::Scene {
+                                surface, objects: &objects, selected: &self.layout.selected_names(),
+                                locked: self.layout.is_locked(), guides: &self.guides, image,
+                            });
                             if let Some((name, x, y)) = action.move_to {
-                                self.features.select_by_name(&name);
-                                if !self.layout.is_manual() { if let Err(error) = self.layout.enable_manual(snapshot) { self.file_status = error; } }
-                                if self.layout.is_manual() {
-                                    self.layout.select_only(&name);
-                                    if let Some(moving) = objects.iter().find(|object| object.name.eq_ignore_ascii_case(&name)) {
-                                        if let Some(other) = canvas_layout::collision_at(&objects, moving, x, y, |a, b, width, height|
-                                            self.layout.allows_overlap(a, b) || canvas_layout::within_native_overlap(snapshot, a, b, width, height)) {
-                                            self.file_status = format!("That position overlaps {other}. Move the objects apart or allow overlap for both in Object layout.");
-                                        } else {
-                                            match self.layout.move_object(&name, x, y) {
-                                                Ok(true) => { self.pending_move = Some(canvas_layout::MoveVisual { object: moving.clone(), x, y }); self.file_status.clear(); }
-                                                Ok(false) => {}
-                                                Err(error) => self.file_status = error,
-                                            }
-                                        }
+                                match self.layout.try_drop(snapshot, &objects, &name, x, y) {
+                                    Ok(Some(visual)) => {
+                                        self.pending_move = Some(visual);
+                                        self.features.select_by_name(&name);
+                                        self.design_mode = false;
+                                        self.file_status.clear();
                                     }
-                                    self.design_mode = false;
+                                    Ok(None) => {}
+                                    Err(error) => self.file_status = error,
                                 }
                             } else if let Some(name) = action.select {
                                 self.features.select_by_name(&name);
@@ -1644,11 +1753,10 @@ impl LabelApp {
                             }
                         } else { self.canvas.cancel(); }
                     }
-                }
             } else { self.canvas.cancel(); }
-            if self.preview_key.as_ref() != Some(&self.key()) {
-                if let (Some(visual), Some((label_width, label_height)), Some((origin_x, origin_y)), Some((print_width, print_height)), Some(snapshot), Some(texture)) = (&self.pending_move, self.preview_dimensions, self.printable_origin, self.printable_dimensions, self.all_layouts.as_ref(), self.preview_image.as_ref()) {
-                    if label_width > 0.0 && label_height > 0.0 {
+            if self.preview_key.as_ref() != Some(&self.key())
+                && let (Some(visual), Some((label_width, label_height)), Some((origin_x, origin_y)), Some((print_width, print_height)), Some(snapshot), Some(texture)) = (&self.pending_move, self.preview_dimensions, self.printable_origin, self.printable_dimensions, self.all_layouts.as_ref(), self.preview_image.as_ref())
+                    && label_width > 0.0 && label_height > 0.0 {
                         let bounds = egui::Rect::from_min_max(
                             egui::pos2(rect.left() + rect.width() * (origin_x / label_width) as f32, rect.top() + rect.height() * (origin_y / label_height) as f32),
                             egui::pos2(rect.left() + rect.width() * ((origin_x + print_width) / label_width) as f32, rect.top() + rect.height() * ((origin_y + print_height) / label_height) as f32));
@@ -1657,33 +1765,65 @@ impl LabelApp {
                             canvas_layout::paint_move(ui, canvas_layout::Surface { rect: bounds, width_mm: print_width, height_mm: print_height }, rect, texture.id(), self.preview_paper, visual, &objects);
                         }
                     }
+            });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some((length, width)) = self.preview_dimensions {
+                    let dimensions = if self.metric_units { format!("{length:.1} × {width:.1} mm") }
+                        else { format!("{:.2} × {:.2} in", length / 25.4, width / 25.4) };
+                    ui.strong(dimensions).on_hover_text("SDK canvas size. The final cut length may differ.");
+                }
+                if self.preview_status != "Preview generated by DYMO SDK." {
+                    ui.label(&self.preview_status);
+                } else {
+                    ui.small(if self.design_mode && self.highres_design.is_some() { "High-resolution design" }
+                        else { "Printer resolution" }).on_hover_text(&self.preview_status);
+                }
+            });
+            if self.design_mode && self.highres_design.is_none() && !self.uses_sdk_geometry() {
+                ui.small("Approximate design. Check the DYMO print preview for exact placement.");
+            }
+            if !self.object_layouts.is_empty() {
+                ui.collapsing("Object measurements", |ui| {
+            for layout in &self.object_layouts {
+                let name = layout["Name"].as_str().unwrap_or("Object");
+                let kind = layout["Kind"].as_str().unwrap_or("object");
+                if let (Some(x), Some(y), Some(width), Some(height)) = (layout["Xmm"].as_f64(), layout["Ymm"].as_f64(), layout["WidthMm"].as_f64(), layout["HeightMm"].as_f64()) {
+                    let scale = if self.metric_units { 1.0 } else { 25.4 };
+                    let unit = if self.metric_units { "mm" } else { "in" };
+                    ui.label(RichText::new(format!("{kind} {name}: position {:.2}, {:.2}; size {:.2} × {:.2} {unit}", x / scale, y / scale, width / scale, height / scale)).small());
                 }
             }
+                });
+            }
             });
-            });
-            ui.add_space(16.0);
-
-            ui.horizontal(|ui| {
-                ui.label("Copies");
-                ui.add(egui::DragValue::new(&mut self.copies).range(1..=100));
-            });
-            ui.add_space(12.0);
+            ui.add_space(3.0);
             let has_content = self.has_print_content();
             let can_print = self.can_print();
-            let button_colour = if can_print { Color32::from_rgb(35, 130, 78) } else { Color32::from_gray(55) };
-            let icon_colour = if can_print { Color32::WHITE } else { Color32::from_gray(145) };
+            let button_colour = if can_print { Color32::from_rgb(35, 130, 78) } else { ui.visuals().widgets.inactive.bg_fill };
+            let icon_colour = if can_print { Color32::WHITE } else { ui.visuals().text_color() };
             let print_button = ui.horizontal_wrapped(|ui| {
+                ui.set_row_height(38.0);
+                ui.label("Copies");
+                ui.add(egui::DragValue::new(&mut self.copies).range(1..=100));
+                ui.add_space(4.0);
                 let button = ui.add_enabled(can_print, egui::Button::new(RichText::new("        Print label").strong().color(icon_colour))
-                    .fill(button_colour).min_size(Vec2::new(150.0, 40.0)));
+                    .fill(button_colour).min_size(Vec2::new(138.0, 38.0)));
+                let hint_width = ui.available_size_before_wrap().x.max(80.0);
+                ui.allocate_ui_with_layout(Vec2::new(hint_width, 38.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 if let Some(issue) = self.preview_print_issue.as_ref().filter(|_| self.preview_key.as_ref() == Some(&self.key())) { ui.label(issue); }
                 else if !has_content && self.preview_image.is_some() && self.preview_key.as_ref() == Some(&self.key()) { ui.label("The preview contains no printable ink."); }
                 else if !has_content { ui.label("Add text or an image before printing."); }
                 else if let Some(block) = self.device_print_block() { ui.label(block.message()); }
-                else if self.connected != Some(true) { ui.label("Connect the 420P and check its status before printing."); }
+                else if self.connected != Some(true) { ui.label("Connect the 420P."); }
                 else if (!self.features.is_empty() || self.layout.is_manual()) && self.design_mode { ui.label("Select DYMO print preview to check the objects before printing."); }
                 else if !can_print { ui.label("Generate a current preview before printing."); }
+                });
                 button
             }).inner;
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("test-print-rect"), print_button.rect));
             let icon_origin = print_button.rect.left_center() + Vec2::new(12.0, -10.0);
             let stroke = egui::Stroke::new(1.5, icon_colour);
             let printer_body = egui::Rect::from_min_size(icon_origin + Vec2::new(0.0, 6.0), Vec2::new(20.0, 11.0));
@@ -1697,11 +1837,9 @@ impl LabelApp {
             if print_button.clicked() {
                 self.queue_print();
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new(&self.print_status).strong());
-            if let Some(cancel) = &self.print_cancel {
-                if ui.button("Cancel remaining labels").clicked() { cancel.store(true, std::sync::atomic::Ordering::Release); }
-            }
+            if !self.print_status.is_empty() { ui.label(RichText::new(&self.print_status).strong()); }
+            if let Some(cancel) = &self.print_cancel
+                && ui.button("Cancel remaining labels").clicked() { cancel.store(true, std::sync::atomic::Ordering::Release); }
             });
             });
             ui.add_space(12.0);
@@ -1728,13 +1866,12 @@ impl LabelApp {
                         Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
                     }
                 }
-                if self.model_picture.is_none() {
-                    if let Ok(image) = image::load_from_memory(include_bytes!("../assets/printer-420p-v6.png")) {
+                if self.model_picture.is_none()
+                    && let Ok(image) = image::load_from_memory(include_bytes!("../assets/printer-420p-v6.png")) {
                         let image = image.to_rgba8();
                         let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw());
                         self.model_picture = Some(ui.ctx().load_texture("settings-420p", pixels, egui::TextureOptions::LINEAR));
                     }
-                }
                 egui::Window::new("Settings").open(&mut settings_open).default_width(540.0).min_width(500.0).max_height(620.0).vscroll(true).resizable(false).show(ui.ctx(), |ui| {
                     ui.horizontal(|ui| {
                         if let Some(picture) = &self.model_picture {
@@ -1832,19 +1969,17 @@ impl LabelApp {
                         let preview_is_current = self.batch_preview_key.as_ref() == Some(&self.batch_key());
                         egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| { ui.label(&self.prepared_batch[self.batch_selected]); });
                         preview = ui.add_enabled(self.batch_preview_receiver.is_none(), egui::Button::new("Preview selected row")).clicked();
-                        if preview_is_current {
-                            if let Some(image) = &self.batch_preview_texture {
+                        if preview_is_current
+                            && let Some(image) = &self.batch_preview_texture {
                                 egui::ScrollArea::horizontal().show(ui, |ui| { ui.add(egui::Image::new(image).fit_to_exact_size(image.size_vec2() * 2.0)); });
                             }
-                        }
                         let ready = self.connected == Some(true) && self.device_print_block().is_none() && self.print_receiver.is_none() && !self.canvas.is_dragging() && self.preview_key.as_ref() == Some(&self.key()) && preview_is_current;
                         print = ui.add_enabled(ready, egui::Button::new("Print batch")).on_disabled_hover_text("Connect the 420P and preview the selected row first.").clicked();
                     }
                     ui.label(&self.batch_status);
                     if self.print_receiver.is_some() { ui.label(&self.print_status); }
-                    if let Some(cancel) = &self.print_cancel {
-                        if ui.button("Cancel remaining labels").clicked() { cancel.store(true, std::sync::atomic::Ordering::Release); }
-                    }
+                    if let Some(cancel) = &self.print_cancel
+                        && ui.button("Cancel remaining labels").clicked() { cancel.store(true, std::sync::atomic::Ordering::Release); }
                 });
                 self.show_batch = open;
                 if preview { self.preview_batch_row(); }
@@ -1855,7 +1990,7 @@ impl LabelApp {
                 let snapshot = if self.preview_key.as_ref() == Some(&self.key()) { self.all_layouts.as_ref() } else { None };
                 egui::Window::new("Object layout").open(&mut open).default_width(400.0).show(ui.ctx(), |ui| {
                     self.layout.ui(ui, snapshot);
-                    if self.layout.is_manual() { if let Some(items) = snapshot.and_then(|value| value.as_array()) {
+                    if self.layout.is_manual() && let Some(items) = snapshot.and_then(|value| value.as_array()) {
                         ui.separator();
                         ui.label("DYMO resolved positions after preview (mm):");
                         for item in items {
@@ -1863,7 +1998,7 @@ impl LabelApp {
                                 ui.label(format!("{name}: x {x:.1}, y {y:.1}, {width:.1} × {height:.1}"));
                             }
                         }
-                    }}
+                    }
                 });
                 self.show_layout = open;
                 if self.layout.is_manual() { self.design_mode = false; }
@@ -1874,7 +2009,11 @@ impl LabelApp {
                 egui::Window::new("Guides").open(&mut open).default_width(400.0).show(ui.ctx(), |ui| { self.guides.ui(ui, dimensions); });
                 self.show_guides = open;
             }
-            if self.pending_document_action.is_some() {
+            if self.export_receiver.is_some() {
+                // A menu or dialog can start a write after this frame's worker poll.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if self.pending_document_action.is_some() && self.export_receiver.is_none() {
                 let mut discard = false;
                 let mut cancel = false;
                 let mut save = false;
@@ -1892,10 +2031,9 @@ impl LabelApp {
                 });
                 if save {
                     self.file_status.clear();
-                    let result = if self.project_path.is_some() { Some(self.save_label_current(true)) }
-                        else { self.choose_label_save(true) };
+                    let result = self.save_from_ui(false, true);
                     match result {
-                        Some(Ok(SaveState::Complete)) => { if !self.file_status.starts_with("Saved, but ") { if let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ui.ctx()); } } }
+                        Some(Ok(SaveState::Complete)) => { if !self.file_status.starts_with("Saved, but ") && let Some(action) = self.pending_document_action.take() { self.perform_document_action(action, ui.ctx()); } }
                         Some(Err(error)) => self.file_status = error,
                         Some(Ok(SaveState::Pending)) | None => {}
                     }
@@ -1908,17 +2046,22 @@ impl LabelApp {
             if self.known_features.iter().any(|name| !names.contains(name)) && self.file_status.starts_with("Added ") {
                 self.file_status.clear();
             }
-            let existing_layout = self.layout.save_value();
-            let existing_names: Vec<String> = existing_layout["objects"].as_array().into_iter().flatten().filter_map(|item| item["name"].as_str().map(str::to_owned)).collect();
-            let deliberately_removed = self.known_features.iter().filter(|name| !names.contains(*name) && existing_names.contains(*name)).cloned().collect::<Vec<_>>();
-            if !deliberately_removed.is_empty() && self.layout.is_manual() {
-                if let Err(error) = self.layout.remove_intentionally(&deliberately_removed) { self.file_status = error; }
-            }
             if self.layout.is_manual() {
-                for name in &self.known_features {
-                    if !names.contains(name) && !self.removed_objects.contains(name) { self.removed_objects.push(name.clone()); }
+                let removed: Vec<_> = self.known_features.iter()
+                    .filter(|name| !names.contains(name) && self.layout.contains(name)).cloned().collect();
+                if !removed.is_empty() && let Err(error) = self.layout.remove_intentionally(&removed) {
+                    self.file_status = error;
                 }
-                if self.known_image && self.image_path.is_empty() && !self.removed_objects.iter().any(|name| name == "ImageObject0") { self.removed_objects.push("ImageObject0".into()); }
+                self.removed_objects.retain(|name| self.layout.contains(name));
+                for name in removed {
+                    if self.layout.contains(&name) && !self.removed_objects.contains(&name) {
+                        self.removed_objects.push(name);
+                    }
+                }
+                if self.known_image && self.image_path.is_empty() && self.layout.contains("ImageObject0")
+                    && !self.removed_objects.iter().any(|name| name == "ImageObject0") {
+                    self.removed_objects.push("ImageObject0".into());
+                }
             } else { self.removed_objects.clear(); }
             self.known_features = names; self.known_image = !self.image_path.is_empty();
             let current = self.key();
@@ -1939,7 +2082,7 @@ impl LabelApp {
             }
             if let Some(due) = self.preview_due {
                 if std::time::Instant::now() >= due && self.preview_receiver.is_none() {
-                    if !self.template_path.trim().is_empty() { self.start_preview(); }
+                    if !self.template_path.trim().is_empty() { self.start_preview(ui.ctx()); }
                     else { self.preview_due = None; }
                 } else {
                     ui.ctx().request_repaint_after(due.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(100)));
@@ -1986,14 +2129,16 @@ fn formatting_controls(ui: &mut egui::Ui, bold: &mut bool, italic: &mut bool, un
         let control_height = ui.text_style_height(&egui::TextStyle::Button).max(ui.spacing().icon_width) + 2.0 * ui.spacing().button_padding.y;
         ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(control_height);
         ui.horizontal_wrapped(|ui| {
-            ui.toggle_value(bold, RichText::new("Bold").strong());
-            ui.toggle_value(italic, RichText::new("Italic").italics());
-            ui.toggle_value(underline, RichText::new("Underline").underline());
+            let compact = ui.available_width() < 430.0;
+            if compact { ui.spacing_mut().item_spacing.x = 4.0; }
+            ui.toggle_value(bold, RichText::new(if compact { "B" } else { "Bold" }).strong()).on_hover_text("Bold");
+            ui.toggle_value(italic, RichText::new(if compact { "I" } else { "Italic" }).italics()).on_hover_text("Italic");
+            ui.toggle_value(underline, RichText::new(if compact { "U" } else { "Underline" }).underline()).on_hover_text("Underline");
             ui.visuals_mut().widgets.hovered.expansion = 0.0;
             ui.visuals_mut().widgets.active.expansion = 0.0;
-            let font_box = egui::ComboBox::from_id_salt("font").selected_text(font.as_str()).height(240.0).show_ui(ui, |ui| { for item in fonts { ui.selectable_value(font, item.clone(), item); } });
+            let font_box = egui::ComboBox::from_id_salt("font").truncate().selected_text(font.as_str()).height(240.0).show_ui(ui, |ui| { for item in fonts { ui.selectable_value(font, item.clone(), item); } });
             let alignment_text = if align == "Center" { "Centre" } else { align.as_str() };
-            let alignment_box = egui::ComboBox::from_id_salt("alignment").selected_text(alignment_text).show_ui(ui, |ui| { for (value, label) in [("Left", "Left"), ("Center", "Centre"), ("Right", "Right")] { ui.selectable_value(align, value.to_owned(), label); } });
+            let alignment_box = egui::ComboBox::from_id_salt("alignment").truncate().selected_text(alignment_text).show_ui(ui, |ui| { for (value, label) in [("Left", "Left"), ("Center", "Centre"), ("Right", "Right")] { ui.selectable_value(align, value.to_owned(), label); } });
             (font_box.response.rect, alignment_box.response.rect)
         }).inner
     }).inner
@@ -2088,6 +2233,14 @@ fn convert_label_file(source: &std::path::Path, target: &std::path::Path, direct
     }
 }
 
+fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b { return true; }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right || left.as_os_str().eq_ignore_ascii_case(right.as_os_str()),
+        _ => false,
+    }
+}
+
 fn has_extension(path: &std::path::Path, extension: &str) -> bool { path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(extension)) }
 
 fn save_label_dialog(current: Option<&std::path::Path>) -> rfd::FileDialog {
@@ -2145,6 +2298,57 @@ fn create_tray(ctx: &egui::Context) -> Result<tray_icon::TrayIcon, String> {
         } else if event.id == quit_id { context.send_viewport_cmd(egui::ViewportCommand::Close); context.request_repaint(); }
     }));
     TrayIconBuilder::new().with_icon(icon).with_menu(Box::new(menu)).with_tooltip(branding::APP_NAME).build().map_err(|e| e.to_string())
+}
+
+fn main() -> eframe::Result {
+    let (acknowledge, update_message, instance) = match updater::startup() {
+        Ok(updater::Startup::Run { acknowledge, message, instance }) => (acknowledge, message, instance),
+        Ok(updater::Startup::Exit) => return Ok(()),
+        Err(error) => { updater::show_error(&error); return Ok(()); }
+    };
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/printer-420p-v6.png"))
+        .expect("bundled DYMO icon must be a valid PNG");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(std::sync::Arc::new(icon))
+            .with_inner_size([1060.0, 760.0])
+            .with_min_inner_size([720.0, 560.0]),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        branding::APP_NAME,
+        options,
+        Box::new(|cc| {
+            let mut app = LabelApp::default();
+            match appearance::load() {
+                Ok(theme) => app.appearance = theme,
+                Err(error) => app.settings_message = error,
+            }
+            app.appearance.apply(&cc.egui_ctx);
+            app.app_window = Some(std::sync::Arc::new(instance));
+            app.app_update_acknowledge = acknowledge;
+            if let Some(message) = update_message { app.app_update_startup_message = Some(message.clone()); app.app_update_status = message; }
+            let update_preferences_loaded = match app_updates::load_repository() {
+                Ok(repository) => { app.app_update_repository = repository; true }
+                Err(error) => { app.app_update_status = error; false }
+            };
+            if app_updates::normalise_repository(&app.app_update_repository).ok().is_some_and(|repo| repo.eq_ignore_ascii_case(app_updates::DEFAULT_REPOSITORY)) {
+                match update_package::install_directory().and_then(|path| update_package::resume(&path)) {
+                    Ok(Some(prepared)) => { app.app_update_status = format!("Version {} is already downloaded and verified. Restart when ready.", prepared.version); app.app_update_prepared = Some(prepared); }
+                    Ok(None) => {}
+                    Err(_) => app.app_update_status = "A previous download could not be verified. Check for updates and download it again.".into(),
+                }
+            }
+            match create_tray(&cc.egui_ctx) { Ok(tray) => app.tray = Some(tray), Err(e) => app.tray_error = Some(e) };
+            let (send, receive) = std::sync::mpsc::channel();
+            app.fonts_receiver = Some(receive);
+            std::thread::spawn(move || { let _ = send.send(sdk::installed_fonts()); });
+            if update_preferences_loaded { app.start_startup_update_check(); }
+            if let Some(path) = startup_label_path(std::env::args_os().skip(1)) { app.request_document_action(PendingDocumentAction::Open(path), &cc.egui_ctx); }
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -2248,10 +2452,10 @@ mod project_tests {
     }
     #[test]
     fn dismissing_an_update_is_per_version_and_does_not_disable_future_launch_notices() {
-        let mut app = LabelApp::default(); app.app_update_release = Some(synthetic_update("9.0.0", true));
+        let mut app = LabelApp { app_update_release: Some(synthetic_update("9.0.0", true)), ..Default::default() };
         assert_eq!(app.app_update_notice_version(), Some("9.0.0")); app.app_update_dismissed_version = Some("9.0.0".into()); assert!(app.app_update_notice_version().is_none());
         app.app_update_release = Some(synthetic_update("9.0.1", true)); assert_eq!(app.app_update_notice_version(), Some("9.0.1"));
-        let mut reopened = LabelApp::default(); reopened.app_update_release = Some(synthetic_update("9.0.0", true)); assert_eq!(reopened.app_update_notice_version(), Some("9.0.0"));
+        let reopened = LabelApp { app_update_release: Some(synthetic_update("9.0.0", true)), ..Default::default() }; assert_eq!(reopened.app_update_notice_version(), Some("9.0.0"));
     }
     #[test]
     fn background_update_results_preserve_the_startup_recovery_message() {
@@ -2261,7 +2465,7 @@ mod project_tests {
     }
     #[test]
     fn viewing_a_notice_opens_update_details_without_downloading_or_closing() {
-        let mut app = LabelApp::default(); app.app_update_release = Some(synthetic_update("9.0.0", true));
+        let mut app = LabelApp { app_update_release: Some(synthetic_update("9.0.0", true)), ..Default::default() };
         app.view_app_update(); assert!(app.show_preferences); assert!(app.app_update_scroll_requested); assert!(app.app_update_notice_version().is_none());
         assert!(app.app_update_download.is_none()); assert!(!app.app_update_restarting); assert!(!app.allow_close);
     }
@@ -2289,10 +2493,10 @@ mod project_tests {
         let path = std::env::temp_dir().join(format!("420p-preserve-native-{}.dymo", std::process::id())); std::fs::write(&path, b"synthetic original").unwrap();
         let mut app = LabelApp::default(); assert!(app.save_as_from_dialog(&path).is_err()); assert_eq!(std::fs::read(&path).unwrap(), b"synthetic original"); std::fs::remove_file(path).unwrap();
     }
-    fn finish_test_dymo_save(app: &mut LabelApp) {
+    fn finish_test_label_save(app: &mut LabelApp) {
         let result = app.export_receiver.as_ref().expect("DYMO save must run in the background").recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         if let Err(error) = &result { panic!("DYMO save failed: {error}"); }
-        app.finish_dymo_write(result, &egui::Context::default());
+        app.finish_label_write(result, &egui::Context::default());
     }
     #[test]
     fn save_formats_reject_unsupported_extensions_and_native_json_overwrite() {
@@ -2311,21 +2515,21 @@ mod project_tests {
         let key = app.document_key(); app.text = "Newer edit".into();
         let path = std::path::PathBuf::from("synthetic.DYMO");
         app.pending_document_action = Some(PendingDocumentAction::Exit);
-        app.finish_dymo_write(Ok(DymoWrite { path: path.clone(), bytes: b"synthetic XML".to_vec(), saved_key: Some(key.clone()), continue_pending: true, warning: None }), &egui::Context::default());
+        app.finish_label_write(Ok(LabelWrite { path: path.clone(), bytes: b"synthetic XML".to_vec(), saved_key: Some(key.clone()), continue_pending: true, warning: None }), &egui::Context::default());
         assert_eq!(app.project_path.as_ref(), Some(&path)); assert_eq!(app.saved_key, key);
         assert_ne!(app.document_key(), app.saved_key); assert!(app.file_status.contains("Newer edits")); assert!(!app.allow_close);
         assert!(matches!(app.pending_document_action, Some(PendingDocumentAction::Exit)));
-        app.finish_dymo_write(Err("Synthetic write failure".into()), &egui::Context::default());
+        app.finish_label_write(Err("Synthetic write failure".into()), &egui::Context::default());
         assert_eq!(app.project_path.as_ref(), Some(&path)); assert_eq!(app.saved_key, key); assert_eq!(app.text, "Newer edit"); assert!(!app.allow_close);
     }
     #[test]
     fn dymo_save_completion_continues_only_after_success_and_export_keeps_destination() {
         let mut app = LabelApp { text: "Save then close".into(), project_path: Some("project.420p".into()), ..Default::default() };
         let saved_key = app.saved_key.clone(); let ctx = egui::Context::default();
-        app.finish_dymo_write(Ok(DymoWrite { path: "copy.dymo".into(), bytes: vec![], saved_key: None, continue_pending: false, warning: None }), &ctx);
+        app.finish_label_write(Ok(LabelWrite { path: "copy.dymo".into(), bytes: vec![], saved_key: None, continue_pending: false, warning: None }), &ctx);
         assert_eq!(app.project_path.as_deref(), Some(std::path::Path::new("project.420p"))); assert_eq!(app.saved_key, saved_key);
         app.pending_document_action = Some(PendingDocumentAction::Exit);
-        app.finish_dymo_write(Ok(DymoWrite { path: "saved.dymo".into(), bytes: b"synthetic XML".to_vec(), saved_key: Some(app.document_key()), continue_pending: true, warning: None }), &ctx);
+        app.finish_label_write(Ok(LabelWrite { path: "saved.dymo".into(), bytes: b"synthetic XML".to_vec(), saved_key: Some(app.document_key()), continue_pending: true, warning: None }), &ctx);
         assert_eq!(app.saved_key, app.document_key()); assert!(app.allow_close); assert!(app.pending_document_action.is_none());
     }
     #[test]
@@ -2346,12 +2550,25 @@ mod project_tests {
         let template = std::path::PathBuf::from(dir).join("9mm.dymo"); let original = std::fs::read(&template).unwrap();
         let mut app = LabelApp { text: "First & saved".into(), template_path: template.to_string_lossy().into_owned(), bold: true, ..Default::default() };
         assert!(app.preview_snapshot.is_none()); assert!(app.connected.is_none());
-        assert_eq!(app.save_label_as_from_dialog(&path, false).unwrap(), SaveState::Pending); finish_test_dymo_save(&mut app);
+        assert_eq!(app.save_label_as_from_dialog(&path, false).unwrap(), SaveState::Pending); finish_test_label_save(&mut app);
         let first = std::fs::read(&path).unwrap(); assert!(String::from_utf8_lossy(&first).contains("<DesktopLabel"));
         assert_eq!(native_labels::read_with_bridge(&path, bridge.clone().into()).unwrap().text, app.text);
         assert_eq!(app.saved_key, app.document_key()); assert_eq!(app.project_path.as_ref(), Some(&path));
-        app.text = "Changed using Ctrl+S".into();
-        assert_eq!(app.save_label_current(false).unwrap(), SaveState::Pending); finish_test_dymo_save(&mut app);
+        // Simulate another programme creating a file while the lossy-save
+        // decision is open. The picker had confirmed an unused filename.
+        let conflict = path.with_extension("conflict.dymo");
+        let confirmed = destination_contents(&conflict).unwrap();
+        std::fs::write(&conflict, b"keep external changes").unwrap();
+        app.start_dymo_write(conflict.clone(), confirmed, true, false).unwrap();
+        let rejected = app.export_receiver.take().unwrap().recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(rejected.is_err());
+        assert_eq!(std::fs::read(&conflict).unwrap(), b"keep external changes");
+        std::fs::remove_file(conflict).unwrap();
+        let alias = path.with_extension("dymo");
+        assert!(app.start_dymo_write(alias, Some(first.clone()), false, false).unwrap_err().contains("Use Save"));
+        assert!(app.export_receiver.is_none());
+        app.text = "Changed using Ctrl+S · Café £5".into();
+        assert_eq!(app.save_label_current(false).unwrap(), SaveState::Pending); finish_test_label_save(&mut app);
         let second = std::fs::read(&path).unwrap(); assert_ne!(first, second);
         assert_eq!(native_labels::read_with_bridge(&path, bridge.into()).unwrap().text, app.text);
         let project = path.with_extension("420p");
@@ -2412,12 +2629,19 @@ mod project_tests {
         let mut app = LabelApp { template_path: std::path::Path::new(&fixtures).join("9mm.dymo").to_string_lossy().into_owned(),
             black_and_white: false, image_path: image.to_string_lossy().into_owned(), ..Default::default() };
         assert_eq!(app.save_label_as_from_dialog(&native, false).unwrap(), SaveState::Pending);
-        finish_test_dymo_save(&mut app);
+        finish_test_label_save(&mut app);
         assert!(std::fs::metadata(&native).unwrap().len() > 4 * 1024 * 1024);
         let preview = sdk::native_preview(native_labels::read(&native).unwrap()).unwrap().image;
         convert_label_file(&native, &project, label_conversion::Direction::ToProject).unwrap();
         std::fs::remove_file(&image).unwrap();
         std::fs::remove_file(&native).unwrap();
+        let mut embedded = LabelApp::default();
+        embedded.load_project(&project).unwrap();
+        assert_eq!(embedded.save_label_current(false).unwrap(), SaveState::Pending);
+        embedded.text = "Edit while verifying".into();
+        finish_test_label_save(&mut embedded);
+        assert_ne!(embedded.document_key(), embedded.saved_key);
+        assert!(embedded.file_status.contains("Newer edits"));
         convert_label_file(&project, &restored, label_conversion::Direction::ToDymo).unwrap();
         assert_eq!(sdk::native_preview(native_labels::read(&restored).unwrap()).unwrap().image, preview);
         std::fs::remove_file(project).unwrap();
@@ -2508,7 +2732,7 @@ mod project_tests {
             let mut reopened = LabelApp::default(); reopened.load_project(&target).unwrap(); let embedded = reopened.native_template.unwrap();
             let preview = sdk::native_preview(embedded).unwrap(); assert_eq!(reference, preview.image, "The converted project preview changed");
             let dymo_target = target.with_extension("dymo");
-            assert_eq!(app.save_label_as_from_dialog(&dymo_target, false).unwrap(), SaveState::Pending); finish_test_dymo_save(&mut app);
+            assert_eq!(app.save_label_as_from_dialog(&dymo_target, false).unwrap(), SaveState::Pending); finish_test_label_save(&mut app);
             let resaved = native_labels::read_with_bridge(&dymo_target, bridge.clone().into()).unwrap();
             let preview = sdk::native_preview(resaved).unwrap(); assert_eq!(reference, preview.image, "Saving as DYMO changed the imported preview");
             std::fs::remove_file(dymo_target).unwrap();
@@ -2561,7 +2785,7 @@ mod project_tests {
         let (old_worker, receiver) = std::sync::mpsc::channel();
         app.batch_preview_receiver = Some(receiver);
         let before_refresh = app.document_key();
-        app.start_preview();
+        app.start_preview(&egui::Context::default());
         assert_eq!(before_refresh, app.document_key());
         assert_ne!(previous, app.batch_key());
         assert!(app.batch_preview_key.is_none() && app.batch_preview_receiver.is_none());
@@ -2569,12 +2793,83 @@ mod project_tests {
     }
 
     #[test]
-    fn refreshing_an_unchanged_image_path_restarts_the_design_image_load() {
+    fn late_contact_edit_stops_update_after_asynchronous_save() {
+        let mut app = LabelApp { pending_document_action: Some(PendingDocumentAction::InstallUpdate), ..Default::default() };
+        let saved_key = Some(app.document_key());
+        app.data_tools.simulate_draft();
+        app.finish_label_write(Ok(LabelWrite { path: "synthetic.dymo".into(), bytes: vec![],
+            saved_key, continue_pending: true, warning: None }), &egui::Context::default());
+        assert!(app.data_tools.has_unsaved_contacts());
+        assert!(matches!(app.pending_document_action, Some(PendingDocumentAction::InstallUpdate)));
+        assert!(!app.app_update_restarting);
+    }
+
+    #[test]
+    fn warn_before_flattening_studio_settings() {
         let mut app = LabelApp::default();
-        app.image_path = "synthetic-missing-image.png".into();
+        assert!(!app.loses_editing_settings());
+        app.layout.toggle_locked();
+        assert!(app.loses_editing_settings());
+        app.layout.toggle_locked();
+        app.guides.set_snapping(false);
+        assert!(app.loses_editing_settings());
+        app.guides.set_snapping(true);
+        app.add_feature(features::FeatureKind::Date);
+        assert!(app.loses_editing_settings());
+    }
+
+    #[test]
+    fn stale_removals_recover_and_unreadable_saves_preserve_the_previous_file() {
+        let dir = project_io::create_staging_dir(&std::env::temp_dir()).unwrap();
+        let path = dir.join("removals.420p");
+        let mut app = LabelApp::default();
+        app.layout.enable_manual(&serde_json::json!([{"Name":"TextObject0","Kind":"TextObject","Xmm":1.0,
+            "Ymm":0.0,"WidthMm":8.0,"HeightMm":5.0,"Layer":0,"IsValid":true,"InCanvas":true}])).unwrap();
+        app.add_feature(features::FeatureKind::Qr);
+        let mut old: serde_json::Value = serde_json::from_slice(&app.project_bytes().unwrap()).unwrap();
+        for count in [64, 65] {
+            let obsolete: Vec<String> = (2..count+2).map(|id| format!("Extra{id}")).collect();
+            old["pendingLayoutRemovals"] = serde_json::json!(obsolete);
+            std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+            app.load_project(&path).unwrap();
+            assert!(app.removed_objects.is_empty());
+            app.removed_objects = obsolete;
+            app.save_current().unwrap();
+            app.load_project(&path).unwrap();
+            assert!(app.removed_objects.is_empty());
+        }
+        let before = std::fs::read(&path).unwrap();
+        app.text = "z".repeat(501);
+        assert!(app.save_current().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_keys_follow_edits_but_ignore_selection() {
+        let mut app = LabelApp::default();
+        let empty = app.key();
+        app.add_feature(features::FeatureKind::Shape);
+        app.add_feature(features::FeatureKind::Line);
+        let populated = app.key();
+        assert_ne!(empty, populated);
+        app.features.select_by_name("Extra1");
+        assert_eq!(populated, app.key());
+        app.layout.toggle_locked();
+        assert_ne!(populated, app.key());
+        app.layout.toggle_locked();
+        assert_eq!(populated, app.key());
+        app.features.remove_by_name("Extra1");
+        assert_ne!(populated, app.key());
+    }
+
+    #[test]
+    fn refreshing_an_unchanged_image_path_restarts_the_design_image_load() {
+        let mut app = LabelApp { image_path: "synthetic-missing-image.png".into(), ..Default::default() };
         app.design_image_key = format!("{:?}", (&app.image_path, app.black_and_white, app.threshold));
         assert!(app.design_image_receiver.is_none());
-        app.start_preview();
+        app.start_preview(&egui::Context::default());
         assert!(app.design_image_receiver.is_some());
     }
 
@@ -2683,13 +2978,12 @@ mod project_tests {
         let (Ok(dir), Ok(_)) = (std::env::var("DYMO_TEST_TEMPLATE_DIR"), std::env::var("DYMO_TEST_BRIDGE")) else { return; };
         let template = std::path::Path::new(&dir).join("9mm.dymo");
         let barcode = serde_json::json!({"kind":"barcode","name":"Extra1","value":"12345","xmm":0,"ymm":0,"widthMm":5,"heightMm":5});
-        let preview = sdk::preview(template.to_string_lossy().into_owned(), "".into(), "".into(), false, 128, 9, false, false, false, "Segoe UI".into(), "Center".into(), vec![barcode], None, None).unwrap();
+        let preview = sdk::preview(sdk::LabelSource { template: template.to_string_lossy().into_owned(), ..Default::default() }, String::new(), vec![barcode]).unwrap();
         assert!(preview.design_image.is_none(), "barcodes require the complete standard image");
         let bytes = sdk::export_snapshot(&preview.snapshot, String::new(), preview.objects).unwrap();
         let path = std::env::temp_dir().join(format!("studio-artwork-fallback-{}.dymo", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let mut app = LabelApp::default();
-        app.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut app = LabelApp { next_status_check: std::time::Instant::now() + std::time::Duration::from_secs(600), ..Default::default() };
         app.connected = Some(true);
         for (file, has_ink) in [(&path, true), (&template, false)] {
             let native = native_labels::read(file).unwrap();
@@ -2783,14 +3077,60 @@ mod project_tests {
         assert_eq!(app.text, "Keep this text");
         assert_eq!(app.image_path, "image.png");
         assert!(app.preview_target_at(egui::pos2(230.0, 30.0), rect).is_none(), "stale geometry must not select an object");
+        app.layout.set_locked(true);
+        app.delete_preview_target(&image);
+        assert_eq!(app.image_path, "image.png");
+        app.layout.set_locked(false);
         app.delete_preview_target(&image);
         assert!(app.image_path.is_empty());
         assert_eq!(app.text, "Keep this text");
     }
     #[test]
+    fn workspace_fits_minimum_window_and_centres_short_and_extra_long_labels() {
+        for (theme, width, height) in [
+            (appearance::Appearance::Light, 720.0, 560.0),
+            (appearance::Appearance::Dark, 1060.0, 760.0),
+            (appearance::Appearance::Firefly, 1200.0, 800.0),
+        ] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut app = LabelApp {
+                next_status_check: std::time::Instant::now() + std::time::Duration::from_secs(600),
+                service_status: "Disconnected".into(), connected: Some(false),
+                preview_dimensions: Some((40.0, 9.0)), zoom: 1.0, ..Default::default()
+            };
+            app.observed_key = app.key();
+            app.preview_key = Some(app.key());
+            for (pixels, rulers, fit) in [(169, true, false), (3200, true, true), (3200, false, true)] {
+                app.show_rulers = rulers;
+                app.fit_requested = fit;
+                app.preview_image = Some(ctx.load_texture("test-tape", egui::ColorImage::filled([pixels, 38], Color32::YELLOW), egui::TextureOptions::NEAREST));
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+                for _ in 0..2 {
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw(ui));
+                    output.textures_delta.clear();
+                }
+                let rect = |name| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name))).unwrap();
+                let canvas = rect("test-workspace-rect");
+                let label = rect("test-label-preview-rect");
+                assert!(screen.contains_rect(canvas) && screen.contains_rect(rect("test-print-rect")));
+                let ruler = if rulers { 36.0 } else { 0.0 };
+                assert!((label.center().x - ruler / 2.0 - canvas.center().x).abs() < 1.0);
+                if fit {
+                    assert!((label.width() + ruler - canvas.width()).abs() < 1.0);
+                    let fitted = app.zoom;
+                    app.toolbar_action(toolbar::Action::ZoomOut, &ctx);
+                    assert!(app.zoom <= fitted);
+                    app.toolbar_action(toolbar::Action::ZoomIn, &ctx);
+                    assert_eq!(app.zoom, 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn editor_renders_with_object_tools_and_an_added_shape() {
-        let mut app = LabelApp::default();
-        app.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut app = LabelApp { next_status_check: std::time::Instant::now() + std::time::Duration::from_secs(60), ..Default::default() };
         app.features.add(features::FeatureKind::Shape, 9).unwrap();
         app.design_mode = false;
         egui::__run_test_ui(|ui| { ui.set_width(1000.0); app.draw(ui); });
@@ -2798,8 +3138,7 @@ mod project_tests {
     }
     #[test]
     fn move_keeps_old_preview_visible_but_invalidates_print_snapshot() {
-        let mut app = LabelApp::default();
-        app.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut app = LabelApp { next_status_check: std::time::Instant::now() + std::time::Duration::from_secs(60), ..Default::default() };
         app.preview_snapshot = Some(sdk::test_snapshot());
         app.preview_objects = Some(vec![]);
         app.preview_key = Some("old key".into());
@@ -2955,11 +3294,11 @@ mod project_tests {
     #[test]
     fn guides_and_manual_object_identities_survive_project_save_and_reopen() {
         let path = std::env::temp_dir().join(format!("dymo-layout-project-{}-{}.420p", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut app = LabelApp::default();
-        app.features = features::Features::load_value(&serde_json::json!([{"kind":"shape","name":"Extra2","variant":"Rectangle","value":""}]), 9).unwrap();
+        let mut app = LabelApp { features: features::Features::load_value(&serde_json::json!([{"kind":"shape","name":"Extra2","variant":"Rectangle","value":""}]), 9).unwrap(), ..Default::default() };
         let snapshot = serde_json::json!([
             {"Name":"TextObject0","Kind":"TextObject","Xmm":1.0,"Ymm":0.0,"WidthMm":8.0,"HeightMm":5.0,"Layer":0,"IsValid":true,"InCanvas":true},
-            {"Name":"Extra2","Kind":"ShapeObject","Xmm":12.0,"Ymm":0.0,"WidthMm":5.0,"HeightMm":5.0,"Layer":1,"IsValid":true,"InCanvas":true}
+            {"Name":"Extra2","Kind":"ShapeObject","Xmm":12.0,"Ymm":0.0,"WidthMm":5.0,"HeightMm":5.0,"Layer":1,"IsValid":true,"InCanvas":true},
+            {"Name":"ImageObject0","Kind":"ImageObject","Xmm":18.0,"Ymm":0.0,"WidthMm":5.0,"HeightMm":5.0,"Layer":2,"IsValid":true,"InCanvas":true}
         ]);
         app.layout.enable_manual(&snapshot).unwrap();
         app.guides = guides::Guides::load_value(&serde_json::json!({"version":1,"visible":true,"snap":true,"verticalMm":[10.0],"horizontalMm":[2.0]})).unwrap();
@@ -2986,55 +3325,4 @@ mod project_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external update");
         std::fs::remove_file(path).unwrap();
     }
-}
-
-fn main() -> eframe::Result {
-    let (acknowledge, update_message, instance) = match updater::startup() {
-        Ok(updater::Startup::Run { acknowledge, message, instance }) => (acknowledge, message, instance),
-        Ok(updater::Startup::Exit) => return Ok(()),
-        Err(error) => { updater::show_error(&error); return Ok(()); }
-    };
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/printer-420p-v6.png"))
-        .expect("bundled DYMO icon must be a valid PNG");
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(std::sync::Arc::new(icon))
-            .with_inner_size([1060.0, 760.0])
-            .with_min_inner_size([720.0, 560.0]),
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
-    };
-    eframe::run_native(
-        branding::APP_NAME,
-        options,
-        Box::new(|cc| {
-            let mut app = LabelApp::default();
-            match appearance::load() {
-                Ok(theme) => app.appearance = theme,
-                Err(error) => app.settings_message = error,
-            }
-            app.appearance.apply(&cc.egui_ctx);
-            app.app_window = Some(std::sync::Arc::new(instance));
-            app.app_update_acknowledge = acknowledge;
-            if let Some(message) = update_message { app.app_update_startup_message = Some(message.clone()); app.app_update_status = message; }
-            let update_preferences_loaded = match app_updates::load_repository() {
-                Ok(repository) => { app.app_update_repository = repository; true }
-                Err(error) => { app.app_update_status = error; false }
-            };
-            if app_updates::normalise_repository(&app.app_update_repository).ok().is_some_and(|repo| repo.eq_ignore_ascii_case(app_updates::DEFAULT_REPOSITORY)) {
-                match update_package::install_directory().and_then(|path| update_package::resume(&path)) {
-                    Ok(Some(prepared)) => { app.app_update_status = format!("Version {} is already downloaded and verified. Restart when ready.", prepared.version); app.app_update_prepared = Some(prepared); }
-                    Ok(None) => {}
-                    Err(_) => app.app_update_status = "A previous download could not be verified. Check for updates and download it again.".into(),
-                }
-            }
-            match create_tray(&cc.egui_ctx) { Ok(tray) => app.tray = Some(tray), Err(e) => app.tray_error = Some(e) };
-            let (send, receive) = std::sync::mpsc::channel();
-            app.fonts_receiver = Some(receive);
-            std::thread::spawn(move || { let _ = send.send(sdk::installed_fonts()); });
-            if update_preferences_loaded { app.start_startup_update_check(); }
-            if let Some(path) = startup_label_path(std::env::args_os().skip(1)) { app.request_document_action(PendingDocumentAction::Open(path), &cc.egui_ctx); }
-            Ok(Box::new(app))
-        }),
-    )
 }

@@ -94,11 +94,10 @@ pub fn write_checked_with_warning(path: &Path, bytes: &[u8], previous: Option<&[
     if let Err(error) = replace_existing(path, &replacement, &backup) {
         // ReplaceFileW may move the old project to the backup even on failure.
         // Restore only if the original name is absent; never overwrite a file.
-        if !path.exists() && backup.exists() {
-            if let Err(restore_error) = move_new(&backup, path) {
+        if !path.exists() && backup.exists()
+            && let Err(restore_error) = move_new(&backup, path) {
                 return Err(format!("Could not save the project: {error}. The original is retained at {}; recovery to {} failed: {restore_error}. The new version is at {}.", backup.display(), path.display(), replacement.display()));
             }
-        }
         if backup.exists() || !path.exists() {
             return Err(format!("Could not save the project: {error}. Recovery files were retained in {}; check them before retrying.", staging.display()));
         }

@@ -41,6 +41,23 @@ pub enum Outcome {
     SubmitFailed { label: usize, accepted: usize, reason: String, last_may_have_been_submitted: bool },
 }
 
+/// A changing row elsewhere on the tape must not disguise a covered counter.
+#[derive(Default)]
+pub struct CounterHistory(std::collections::HashMap<String, std::collections::HashSet<String>>);
+
+impl CounterHistory {
+    pub fn check(&mut self, job: &Job, marks: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        for counter in job.objects.iter().filter(|o| o["kind"] == "counter") {
+            let name = counter["name"].as_str().ok_or("Missing counter name.")?;
+            let mark = marks.get(name).filter(|m| !m.is_empty()).ok_or("Missing counter image.")?;
+            if !self.0.entry(name.into()).or_default().insert(mark.clone()) {
+                return Err(format!("Counter '{name}' has repeated printed marks. Check for overlapping objects."));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Validate and render the entire batch before sending its first job. Each
 /// successful preflight returns an owned proof/snapshot used for that job's
 /// single submit call. Cancellation is cooperative: an in-flight callback is
@@ -90,6 +107,16 @@ pub fn run<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_counter_pixels_block_a_batch_even_if_row_text_changes() {
+        let mut proof = CounterHistory::default();
+        let mut job = Job { text: "First".into(), objects: vec![serde_json::json!({"kind":"counter","name":"N"})] };
+        let marks = std::collections::BTreeMap::from([("N".into(), "mark".into())]);
+        assert!(proof.check(&job, &marks).is_ok());
+        job.text = "Second".into();
+        assert!(proof.check(&job, &marks).is_err());
+        assert!(proof.check(&job, &Default::default()).is_err());
+    }
     use serde_json::json;
     use std::{cell::RefCell, sync::atomic::AtomicUsize};
 

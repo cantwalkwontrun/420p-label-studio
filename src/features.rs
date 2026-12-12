@@ -185,6 +185,7 @@ impl Feature {
 }
 
 impl Features {
+    pub fn same_contents(&self, other: &Self) -> bool { self.objects == other.objects }
     pub fn is_empty(&self) -> bool { self.objects.is_empty() }
     pub fn names(&self) -> Vec<String> { self.objects.iter().map(|object| object.name.clone()).collect() }
     pub(crate) fn remove_by_name(&mut self, name: &str) -> bool {
@@ -349,7 +350,7 @@ impl Features {
     }
     /// Adds an object list and an editor for the selected object. The returned
     /// flag indicates a document change and should invalidate the preview.
-    pub fn ui(&mut self, ui: &mut egui::Ui, tape_width_mm: u8) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, tape_width_mm: u8, document: u64, locked: bool) -> bool {
         let mut changed = false;
         if self.objects.is_empty() { ui.label("No additional objects."); return false; }
         ui.label(RichText::new("Objects follow DYMO’s tape layout; positions and sizes may change.").small());
@@ -359,8 +360,9 @@ impl Features {
         let Some(index) = self.selected.filter(|index| *index < self.objects.len()) else { return false; };
         ui.separator();
         let obj = &mut self.objects[index];
+        let editor = egui::Id::new(("studio-feature", document, &obj.name, obj.kind.wire()));
         match obj.kind {
-            FeatureKind::Text | FeatureKind::Address => { ui.label(if obj.kind == FeatureKind::Address { "Address text" } else { "Text" }); changed |= ui.text_edit_multiline(&mut obj.value).changed(); }
+            FeatureKind::Text | FeatureKind::Address => { ui.label(if obj.kind == FeatureKind::Address { "Address text" } else { "Text" }); changed |= ui.add(egui::TextEdit::multiline(&mut obj.value).id(editor)).changed(); }
             FeatureKind::Barcode => {
                 let formats = [("Code128", "Code 128"), ("Code39", "Code 39"), ("UpcE", "UPC-E"), ("Ean13", "EAN-13"), ("Ean8", "EAN-8"), ("UpcA", "UPC-A")];
                 let current = barcode_format(&obj.variant).and_then(|v| formats.iter().find(|(value, _)| *value == v)).map(|(_, display)| *display).unwrap_or("Unsupported");
@@ -369,10 +371,10 @@ impl Features {
                     for (value, display) in formats { changed |= ui.selectable_value(&mut obj.variant, value.to_owned(), display).changed(); }
                 });
                 ui.label("Barcode data");
-                changed |= ui.text_edit_singleline(&mut obj.value).changed();
+                changed |= ui.add(egui::TextEdit::singleline(&mut obj.value).id(editor)).changed();
                 ui.label(RichText::new("Retail codes must include the check digit. Check the printed barcode with a scanner.").small());
             }
-            FeatureKind::Qr => { ui.label("QR content"); changed |= ui.text_edit_multiline(&mut obj.value).changed(); ui.label(RichText::new("A small tape may produce an unreadable QR code; check with a scanner.").small()); }
+            FeatureKind::Qr => { ui.label("QR content"); changed |= ui.add(egui::TextEdit::multiline(&mut obj.value).id(editor)).changed(); ui.label(RichText::new("A small tape may produce an unreadable QR code; check with a scanner.").small()); }
             FeatureKind::Date => {
                 let current = match date_format(&obj.variant) { Some("Time") => "Time", Some("DateAndTime") => "Date and time", _ => "Date" };
                 egui::ComboBox::from_id_salt("date-format").selected_text(current).show_ui(ui, |ui| {
@@ -386,7 +388,7 @@ impl Features {
                 } else {
                     let hint = match date_format(&obj.variant) { Some("Time") => "HH:MM (24-hour)", Some("DateAndTime") => "YYYY-MM-DDTHH:MM", _ => "YYYY-MM-DD" };
                     ui.label(format!("Fixed value ({hint})"));
-                    changed |= ui.text_edit_singleline(&mut obj.value).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(&mut obj.value).id(editor)).changed();
                 }
             }
             FeatureKind::Counter => {
@@ -402,7 +404,7 @@ impl Features {
             }
         }
         if let Err(error) = obj.validate() { ui.colored_label(ui.visuals().error_fg_color, error); }
-        if ui.button("Remove object").clicked() {
+        if ui.add_enabled(!locked, egui::Button::new("Remove object")).clicked() {
             self.objects.remove(index);
             self.selected = if self.objects.is_empty() { None } else { Some(index.min(self.objects.len() - 1)) };
             changed = true;
@@ -415,6 +417,37 @@ impl Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_history_is_scoped_to_the_document_and_selected_object() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let mut model = Features::load_value(&json!([
+            {"kind":"text","name":"Extra1","value":"First recipient"},
+            {"kind":"text","name":"Extra2","value":"Second recipient"}
+        ]), 9).unwrap();
+        let ctx = Context::default();
+        let mut tick = 0.0;
+        let mut frame = |model: &mut Features, doc: u64, events| {
+            tick += 0.1;
+            let raw = RawInput { events, time: Some(tick), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| { model.ui(ui, 9, doc, false); });
+            output.textures_delta.clear();
+        };
+        let focus = |doc, name| ctx.memory_mut(|memory| memory.request_focus(
+            egui::Id::new(("studio-feature", doc, name, "text"))));
+        let undo = Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false,
+            modifiers: Modifiers { ctrl: true, command: true, ..Default::default() } };
+        for (doc, name) in [(1_u64, "Extra1"), (1, "Extra2"), (2, "Extra2")] {
+            if doc == 2 { model.objects[1].value = "Other document".into(); }
+            model.select_by_name(name);
+            frame(&mut model, doc, vec![]);
+            focus(doc, name);
+            frame(&mut model, doc, vec![]);
+            assert!(ctx.memory(|memory| memory.focused().is_some()));
+            frame(&mut model, doc, vec![undo.clone()]);
+            assert_eq!(model.objects[1].value, if doc == 2 { "Other document" } else { "Second recipient" });
+        }
+    }
+
     #[test]
     fn oversized_multibyte_draft_keeps_previous_project_until_shortened() {
         let dir = crate::project_io::create_staging_dir(&std::env::temp_dir()).unwrap();

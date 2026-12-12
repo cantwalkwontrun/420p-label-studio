@@ -26,11 +26,18 @@ impl Appearance {
         for theme in [Theme::Light, Theme::Dark] {
             let mut style = (*ctx.style_of(theme)).clone();
             style.visuals = match theme {
-                Theme::Light => Visuals::light(),
+                Theme::Light => studio(false),
                 Theme::Dark if self == Self::Firefly => firefly(),
-                Theme::Dark => Visuals::dark(),
+                Theme::Dark => studio(true),
             };
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            let v = &mut style.visuals;
+            v.window_corner_radius = 10.into();
+            v.menu_corner_radius = 7.into();
+            for widget in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                widget.corner_radius = 6.into();
+                widget.expansion = 0.0;
+            }
+            style.spacing.item_spacing = egui::vec2(8.0, 7.0);
             style.spacing.button_padding = egui::vec2(10.0, 6.0);
             for (key, size) in [(egui::TextStyle::Body, 14.0), (egui::TextStyle::Button, 14.0),
                 (egui::TextStyle::Heading, 20.0), (egui::TextStyle::Small, 12.0)] {
@@ -46,6 +53,50 @@ impl Appearance {
     }
 }
 
+fn studio(dark: bool) -> Visuals {
+    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let colour = |night: [u8; 3], day: [u8; 3]| {
+        let [r, g, b] = if dark { night } else { day };
+        Color32::from_rgb(r, g, b)
+    };
+    let text = colour([215, 222, 232], [41, 51, 68]);
+    let border = colour([54, 63, 76], [214, 221, 231]);
+    let surface = colour([34, 41, 52], [255, 255, 255]);
+    let accent = colour([99, 214, 192], [0, 104, 90]);
+    let selected = colour([26, 83, 80], [201, 241, 232]);
+    v.panel_fill = colour([23, 28, 36], [244, 246, 249]);
+    v.window_fill = surface;
+    v.window_stroke.color = border;
+    v.faint_bg_color = surface;
+    v.extreme_bg_color = colour([17, 22, 30], [237, 241, 246]);
+    v.selection.bg_fill = selected;
+    v.selection.stroke.color = colour([209, 255, 245], [0, 75, 65]);
+    v.hyperlink_color = accent;
+    v.text_cursor.stroke.color = accent;
+    v.widgets.noninteractive.fg_stroke.color = text;
+    v.widgets.noninteractive.bg_stroke.color = border;
+    let hover = colour([63, 77, 95], [219, 227, 237]);
+    for (widget, fill) in [
+        (&mut v.widgets.inactive, colour([46, 55, 69], [232, 237, 244])),
+        (&mut v.widgets.hovered, hover),
+        (&mut v.widgets.active, selected),
+        (&mut v.widgets.open, hover),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.fg_stroke.color = text;
+        widget.bg_stroke.color = border;
+    }
+    v.widgets.active.bg_stroke.color = accent;
+    v
+}
+
+pub fn panel(ui: &egui::Ui, margin: i8) -> egui::Frame {
+    egui::Frame::new().fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(10).inner_margin(margin)
+}
+
 // Studio's UI mapping of the FireFly Pro editor, sidebar, foreground and accent colours.
 fn firefly() -> Visuals {
     let mut v = Visuals::dark();
@@ -53,6 +104,7 @@ fn firefly() -> Visuals {
     let panel = Color32::from_rgb(14, 20, 33);
     let text = Color32::from_rgb(176, 186, 221);
     let accent = Color32::from_rgb(145, 179, 98);
+    v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(38, 50, 70);
     v.panel_fill = canvas;
     v.window_fill = panel;
     v.extreme_bg_color = canvas;
@@ -114,7 +166,7 @@ mod tests {
             assert_eq!(system == ThemePreference::System, mode == Appearance::System);
             let dark = ctx.style_of(Theme::Dark);
             assert_eq!(dark.visuals.panel_fill == firefly().panel_fill, mode == Appearance::Firefly);
-            assert_eq!(ctx.style_of(Theme::Light).visuals.panel_fill, Visuals::light().panel_fill);
+            assert_eq!(ctx.style_of(Theme::Light).visuals.panel_fill, studio(false).panel_fill);
             if mode == Appearance::Light { assert_eq!(ctx.theme(), Theme::Light); }
         }
         for system_theme in [Theme::Light, Theme::Dark] {
