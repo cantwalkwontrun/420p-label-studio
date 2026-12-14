@@ -2290,13 +2290,13 @@ fn create_tray(ctx: &egui::Context) -> Result<tray_icon::TrayIcon, String> {
         }
     }));
     let context = ctx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         if event.id == open_id {
             context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
             context.request_repaint();
         } else if event.id == quit_id { context.send_viewport_cmd(egui::ViewportCommand::Close); context.request_repaint(); }
-    }));
+    })));
     TrayIconBuilder::new().with_icon(icon).with_menu(Box::new(menu)).with_tooltip(branding::APP_NAME).build().map_err(|e| e.to_string())
 }
 
