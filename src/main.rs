@@ -10,10 +10,13 @@ mod recents;
 mod label_conversion;
 mod recycle;
 mod app_updates;
+mod update_dialog;
 mod update_package;
 mod updater;
 mod branding;
+mod studio_icon;
 mod toolbar;
+mod tray_menu;
 mod features;
 mod project_io;
 mod sequence;
@@ -79,6 +82,7 @@ struct LabelApp {
     app_update_acknowledge: Option<String>,
     app_update_exit_after_download: bool,
     app_update_startup_checked: bool,
+    update_flow: update_dialog::Flow,
     app_update_dismissed_version: Option<String>,
     app_update_startup_message: Option<String>,
     app_update_scroll_requested: bool,
@@ -173,20 +177,38 @@ struct LabelApp {
     observed_key: String,
     preview_due: Option<std::time::Instant>,
     zoom: f32,
-    tray: Option<tray_icon::TrayIcon>,
+    tray: Option<tray_menu::Tray>,
     tray_error: Option<String>,
 }
 
 impl Default for LabelApp {
     fn default() -> Self {
         let template_path = built_in_template(9).unwrap_or_default();
-        let mut app = Self { object_cache: Default::default(), document_generation: 0, app_window: None, app_update_repository: app_updates::DEFAULT_REPOSITORY.to_owned(), app_update_status: "Check GitHub for the latest app release.".into(), app_update_release: None, app_update_receiver: None, app_update_download: None, app_update_cancel: None, app_update_prepared: None, app_update_progress: None, app_update_install_receiver: None, app_update_restarting: false, app_update_acknowledge: None, app_update_exit_after_download: false, app_update_startup_checked: false, app_update_dismissed_version: None, app_update_startup_message: None, app_update_scroll_requested: false, model_picture: None, export_receiver: None, text: String::new(), width_mm: 9, copies: 1, service_status: "Not checked".into(), status_receiver: None, device_status: None, device_status_time: None, template_path, native_template: None, native_import_receiver: None, conversion_receiver: None, label_converter: label_conversion::Converter::default(), preview_receiver: None, preview_image: None, highres_design: None, preview_dimensions: None, printable_dimensions: None, printable_origin: None, preview_snapshot: None, preview_objects: None, all_layouts: None, empty_primary_text: None, pending_move: None, preview_paper: Color32::WHITE, preview_has_ink: false, preview_print_issue: None, preview_generation: 0, design_mode: true, design_image: None, design_image_key: String::new(), design_image_receiver: None, right_click_selection: None, preview_context_target: None, show_rulers: true, metric_units: true, show_about: false, show_preferences: false, appearance: appearance::Appearance::default(), settings_message: String::new(), association_worker: None, show_tips: false, show_layout: false, show_guides: false, fit_requested: false, features: features::Features::default(), layout: layout_tools::LayoutState::default(), guides: guides::Guides::default(), canvas: canvas_layout::CanvasInteraction::default(), known_features: Vec::new(), known_image: false, removed_objects: Vec::new(), object_layouts: Vec::new(), project_path: None, saved_disk_snapshot: None, saved_key: String::new(), pending_document_action: None, data_tools: data_tools::DataTools::default(), prepared_batch: Vec::new(), show_batch: false, batch_selected: 0, batch_preview_receiver: None, batch_preview_key: None, batch_preview_texture: None, batch_status: String::new(), allow_close: false, preview_status: "Generate a preview to see the label.".into(), preview_base_key: None, threshold_image_blank: false, image_path: String::new(), black_and_white: true, threshold: 128, preview_key: None, pending_key: None, print_receiver: None, print_cancel: None, print_status: String::new(), connected: None, bold: false, italic: false, underline: false, font: "Segoe UI".into(), fonts: vec!["Segoe UI".into(), "Arial".into(), "Calibri".into()], fonts_receiver: None, align: "Center".into(), next_status_check: std::time::Instant::now(), file_status: String::new(), observed_key: String::new(), preview_due: None, zoom: 2.0, tray: None, tray_error: None };
+        let mut app = Self { object_cache: Default::default(), document_generation: 0, app_window: None, app_update_repository: app_updates::DEFAULT_REPOSITORY.to_owned(), app_update_status: "Check GitHub for the latest app release.".into(), app_update_release: None, app_update_receiver: None, app_update_download: None, app_update_cancel: None, app_update_prepared: None, app_update_progress: None, app_update_install_receiver: None, app_update_restarting: false, app_update_acknowledge: None, app_update_exit_after_download: false, app_update_startup_checked: false, update_flow: Default::default(), app_update_dismissed_version: None, app_update_startup_message: None, app_update_scroll_requested: false, model_picture: None, export_receiver: None, text: String::new(), width_mm: 9, copies: 1, service_status: "Not checked".into(), status_receiver: None, device_status: None, device_status_time: None, template_path, native_template: None, native_import_receiver: None, conversion_receiver: None, label_converter: label_conversion::Converter::default(), preview_receiver: None, preview_image: None, highres_design: None, preview_dimensions: None, printable_dimensions: None, printable_origin: None, preview_snapshot: None, preview_objects: None, all_layouts: None, empty_primary_text: None, pending_move: None, preview_paper: Color32::WHITE, preview_has_ink: false, preview_print_issue: None, preview_generation: 0, design_mode: true, design_image: None, design_image_key: String::new(), design_image_receiver: None, right_click_selection: None, preview_context_target: None, show_rulers: true, metric_units: true, show_about: false, show_preferences: false, appearance: appearance::Appearance::default(), settings_message: String::new(), association_worker: None, show_tips: false, show_layout: false, show_guides: false, fit_requested: false, features: features::Features::default(), layout: layout_tools::LayoutState::default(), guides: guides::Guides::default(), canvas: canvas_layout::CanvasInteraction::default(), known_features: Vec::new(), known_image: false, removed_objects: Vec::new(), object_layouts: Vec::new(), project_path: None, saved_disk_snapshot: None, saved_key: String::new(), pending_document_action: None, data_tools: data_tools::DataTools::default(), prepared_batch: Vec::new(), show_batch: false, batch_selected: 0, batch_preview_receiver: None, batch_preview_key: None, batch_preview_texture: None, batch_status: String::new(), allow_close: false, preview_status: "Generate a preview to see the label.".into(), preview_base_key: None, threshold_image_blank: false, image_path: String::new(), black_and_white: true, threshold: 128, preview_key: None, pending_key: None, print_receiver: None, print_cancel: None, print_status: String::new(), connected: None, bold: false, italic: false, underline: false, font: "Segoe UI".into(), fonts: vec!["Segoe UI".into(), "Arial".into(), "Calibri".into()], fonts_receiver: None, align: "Center".into(), next_status_check: std::time::Instant::now(), file_status: String::new(), observed_key: String::new(), preview_due: None, zoom: 2.0, tray: None, tray_error: None };
         app.saved_key = app.document_key();
         app
     }
 }
 
 impl LabelApp {
+    fn poll_printer(&mut self, ctx: &egui::Context) {
+        if self.app_update_restarting || self.allow_close { return; }
+        if let Some(tray) = &mut self.tray { tray.expire_status(); }
+        if let Some(receiver) = &self.status_receiver {
+            match receiver.try_recv() {
+                Ok(result) => { self.apply_device_status(result); self.status_receiver = None; self.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(15); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.apply_device_status(Err("Printer check failed.".into())); self.status_receiver = None; self.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(15); }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(300)),
+            }
+        }
+        if self.status_receiver.is_none() && self.print_receiver.is_none() && std::time::Instant::now() >= self.next_status_check {
+            self.start_status_check();
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        } else if self.status_receiver.is_none() && self.print_receiver.is_none() {
+            ctx.request_repaint_after(self.next_status_check.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
     fn start_status_check(&mut self) {
         if self.status_receiver.is_some() || self.print_receiver.is_some() { return; }
         let (send, receive) = std::sync::mpsc::channel();
@@ -209,6 +231,7 @@ impl LabelApp {
                 self.device_status_time = None;
             }
         }
+        if let Some(tray) = &mut self.tray { tray.set_status(self.device_status.as_ref()); }
     }
 
     fn device_status_ui(&self, ui: &mut egui::Ui, expanded: bool) {
@@ -266,6 +289,8 @@ impl LabelApp {
         };
         if save_repository
             && let Err(error) = app_updates::save_repository(&repository) { self.app_update_status = error; return; }
+        if save_repository { self.app_update_dismissed_version = None; }
+        self.update_flow = Default::default();
         self.app_update_repository = repository.clone();
         self.app_update_release = None;
         self.app_update_progress = None;
@@ -275,31 +300,10 @@ impl LabelApp {
         std::thread::spawn(move || { let result = check(&repository); let _ = send.send((repository, result)); });
     }
 
-    fn app_update_notice_version(&self) -> Option<&str> {
-        self.app_update_release.as_ref().filter(|release| release.newer && self.app_update_dismissed_version.as_deref() != Some(release.version.as_str())).map(|release| release.version.as_str())
-    }
-
     fn view_app_update(&mut self) {
         self.show_preferences = true;
         self.app_update_scroll_requested = true;
         self.app_update_dismissed_version = self.app_update_release.as_ref().map(|release| release.version.clone());
-    }
-
-    fn app_update_notice_ui(&mut self, ctx: &egui::Context) {
-        let Some(version) = self.app_update_notice_version().map(str::to_owned) else { return; };
-        // A foreground notice leaves the editor's geometry unchanged when a
-        // background reply arrives, including while an object is being dragged.
-        egui::Area::new(egui::Id::new("app-update-notice")).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
-            .order(egui::Order::Foreground).movable(false).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(10).show(ui, |ui| {
-                    ui.set_max_width(330.0);
-                    ui.strong(format!("Version {version} is available"));
-                    ui.horizontal(|ui| {
-                        if ui.button("View update").clicked() { self.view_app_update(); }
-                        if ui.button("Dismiss").clicked() { self.app_update_dismissed_version = Some(version.clone()); }
-                    });
-                });
-            });
     }
 
     fn app_updates_ui(&mut self, ui: &mut egui::Ui) {
@@ -330,13 +334,14 @@ impl LabelApp {
             if let Some((received, total)) = self.app_update_progress.filter(|(_, total)| *total > 0) {
                 ui.add(egui::ProgressBar::new((received as f64 / total as f64).clamp(0.0, 1.0) as f32).text(format!("{:.1} / {:.1} MB", received as f64 / 1_048_576.0, total as f64 / 1_048_576.0)));
             } else { ui.spinner(); }
-            if ui.button("Cancel download").clicked() {
-                if let Some(cancel) = &self.app_update_cancel { cancel.store(true, std::sync::atomic::Ordering::Release); }
-                self.app_update_status = "Cancelling the update download…".into();
-            }
+            if ui.button("Cancel download").clicked() { self.cancel_update_download(); }
         }
         let mut download = false;
         if let Some(release) = &self.app_update_release {
+            if release.newer && ui.add_enabled(!busy, egui::Button::new("What’s new")).clicked() {
+                self.app_update_dismissed_version = None;
+                self.update_flow = Default::default();
+            }
             if release.newer && self.app_update_prepared.as_ref().is_none_or(|prepared| prepared.version != release.version) {
                 let label = if self.app_update_prepared.is_some() { "Download latest update" } else { "Download update" };
                 download = ui.add_enabled(!busy && release.package.is_some(), egui::Button::new(label)).clicked();
@@ -387,6 +392,7 @@ impl LabelApp {
                     self.app_update_progress = Some((done, total));
                 }
                 Ok(update_package::DownloadEvent::Finished(result)) => {
+                    let verified = result.is_ok() && !self.app_update_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
                     match result {
                         // Publication is the worker's commit point. A later
                         // cancel click cannot undo an already verified stage.
@@ -394,12 +400,14 @@ impl LabelApp {
                         Err(error) => self.app_update_status = error,
                     }
                     self.app_update_download = None; self.app_update_cancel = None; self.app_update_progress = None;
+                    self.finish_dialog_download(verified, ctx);
                     if self.app_update_exit_after_download { self.app_update_exit_after_download = false; self.request_document_action(PendingDocumentAction::Exit, ctx); }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.app_update_download = None; self.app_update_cancel = None; self.app_update_progress = None;
                     self.app_update_status = "The update download stopped unexpectedly. Nothing was installed.".into();
+                    self.finish_dialog_download(false, ctx);
                     if self.app_update_exit_after_download { self.app_update_exit_after_download = false; self.request_document_action(PendingDocumentAction::Exit, ctx); }
                 }
             }
@@ -680,6 +688,40 @@ impl LabelApp {
         toolbar::ToolbarState { can_print: self.can_print(), has_text: !self.text.is_empty(), can_undo: undoer.has_undo(&current), can_redo: undoer.has_redo(&current), has_selection: !cursor.is_empty(), bold: self.bold, italic: self.italic, underline: self.underline, rulers: self.show_rulers, can_toggle_rulers: true, can_change_units: true, metric: self.metric_units, can_fit: true, can_show_about: true, can_save: self.export_receiver.is_none() && self.native_import_receiver.is_none(), can_export: self.can_export(), layout_locked: self.layout.is_locked(), can_order: self.layout.can_order(), can_align_objects: self.layout.can_align_objects(), can_align_label: self.layout.can_align_to_label() && self.preview_key.as_ref() == Some(&self.key()) && self.printable_dimensions.is_some(), guides_visible: self.guides.is_visible(), guide_snap: self.guides.snapping_enabled() }
     }
 
+    fn open_recent(&mut self, path: std::path::PathBuf, ctx: &egui::Context) {
+        if path.is_file() {
+            self.request_document_action(PendingDocumentAction::Open(path), ctx);
+        } else {
+            self.file_status = "That recent label is no longer available. Locate it using Open, or clear the recent list.".into();
+        }
+    }
+
+    fn tray_action(&mut self, command: tray_menu::Command, ctx: &egui::Context) {
+        use tray_menu::Command;
+        use toolbar::Action;
+        if self.pending_document_action.is_some() || self.native_import_receiver.is_some() || self.app_update_restarting || self.app_update_notice_version().is_some() { return; }
+        match command {
+            Command::Recent(path) => self.open_recent(path, ctx),
+            Command::Refresh => {
+                if self.status_receiver.is_none() && self.print_receiver.is_none() {
+                    self.service_status = "Checking…".into();
+                    self.start_status_check();
+                    ctx.request_repaint();
+                }
+            }
+            Command::New => self.toolbar_action(Action::New, ctx),
+            Command::Open => self.toolbar_action(Action::Open, ctx),
+            Command::Convert => self.toolbar_action(Action::ConvertDymo, ctx),
+            Command::Settings => self.toolbar_action(Action::Preferences, ctx),
+            Command::Updates => {
+                self.app_update_scroll_requested = true;
+                self.toolbar_action(Action::CheckAppUpdates, ctx);
+            }
+            Command::About => self.toolbar_action(Action::About, ctx),
+            Command::Show | Command::Exit => {} // Handled directly even while the window is hidden.
+        }
+    }
+
     fn toolbar_action(&mut self, action: toolbar::Action, ctx: &egui::Context) {
         use toolbar::Action;
         match action {
@@ -693,7 +735,7 @@ impl LabelApp {
             Action::LayoutAlignLabel(alignment) => if self.preview_key.as_ref() == Some(&self.key()) && let Some((width, height)) = self.printable_dimensions && let Err(error) = self.layout.align_to_canvas(alignment, width, height) { self.file_status = error; },
             Action::New => self.request_document_action(PendingDocumentAction::New, ctx),
             Action::Open => if let Some(path) = open_label_dialog().pick_file() { self.request_document_action(PendingDocumentAction::Open(path), ctx); },
-            Action::OpenRecent(index) => if let Some(path) = recents::load().get(index).cloned() { if path.is_file() { self.request_document_action(PendingDocumentAction::Open(path), ctx); } else { self.file_status = "That recent label is no longer available. Locate it using Open, or clear the recent list.".into(); } },
+            Action::OpenRecent(index) => if let Some(path) = recents::load().get(index).cloned() { self.open_recent(path, ctx); },
             Action::ClearRecents => { recents::clear(); self.file_status = "Recent labels cleared.".into(); },
             Action::Save => self.save_label_command(false),
             Action::SaveAs => self.save_label_command(true),
@@ -1266,6 +1308,7 @@ fn replace_text_range(text: &mut String, range: std::ops::Range<usize>, replacem
 
 impl LabelApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
+            if self.tray.is_none() { self.poll_printer(ui.ctx()); }
             if let Some(receiver) = &self.native_import_receiver {
                 match receiver.try_recv() {
                     Ok((path, Ok(native))) => { self.native_import_receiver = None; self.apply_native_label(&path, native); recents::record(&path); ui.ctx().data_mut(|data| data.remove::<egui::text_edit::TextEditState>(egui::Id::new("label-text-editor"))); }
@@ -1286,6 +1329,9 @@ impl LabelApp {
                 }
             }
             ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+            // A verified, user-requested update can enter restart here. Do not
+            // start another preview or printer check after the final busy check.
+            self.poll_app_update_download(ui.ctx());
             if self.app_update_restarting {
                 let received = self.app_update_install_receiver.as_ref().map(|receiver| receiver.try_recv());
                 match received {
@@ -1298,11 +1344,12 @@ impl LabelApp {
                     ui.heading("Installing app update"); ui.label(&self.app_update_status); ui.spinner();
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); return;
                 }
+                self.show_preferences = true;
+                self.app_update_scroll_requested = true;
             }
-            self.poll_app_update_download(ui.ctx());
             let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
-            if let Some(path) = dropped.first().filter(|_| dropped.len() == 1) && startup_label_path([path.clone().into_os_string()]).is_some() { self.request_document_action(PendingDocumentAction::Open(path.clone()), ui.ctx()); }
-            if self.pending_document_action.is_none() {
+            if self.app_update_notice_version().is_none() && let Some(path) = dropped.first().filter(|_| dropped.len() == 1) && startup_label_path([path.clone().into_os_string()]).is_some() { self.request_document_action(PendingDocumentAction::Open(path.clone()), ui.ctx()); }
+            if self.pending_document_action.is_none() && self.app_update_notice_version().is_none() {
                 let action = ui.input_mut(|input| {
                     if input.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::S) { Some(toolbar::Action::SaveAs) }
                     else if input.consume_key(egui::Modifiers::CTRL, egui::Key::N) { Some(toolbar::Action::New) }
@@ -1346,7 +1393,6 @@ impl LabelApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)),
                 }
             }
-            self.app_update_notice_ui(ui.ctx());
             if let Some(receiver) = &self.print_receiver {
                 match receiver.try_recv() {
                     Ok(PrintEvent::Single(Ok(()))) => { self.print_status = "Print job accepted by DYMO.".into(); self.print_receiver = None; }
@@ -1452,26 +1498,16 @@ impl LabelApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)),
                 }
             }
-            if let Some(receiver) = &self.status_receiver {
-                match receiver.try_recv() {
-                    Ok(result) => { self.apply_device_status(result); self.status_receiver = None; self.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(15); }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.apply_device_status(Err("Printer check failed.".into())); self.status_receiver = None; self.next_status_check = std::time::Instant::now() + std::time::Duration::from_secs(15); }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)),
-                }
-            }
-            if self.status_receiver.is_none() && self.print_receiver.is_none() && std::time::Instant::now() >= self.next_status_check {
-                self.start_status_check();
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-            } else if self.status_receiver.is_none() && self.print_receiver.is_none() {
-                ui.ctx().request_repaint_after(self.next_status_check.saturating_duration_since(std::time::Instant::now()));
-            }
             egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Frame::new().inner_margin(16).show(ui, |ui| {
             let toolbar_state = self.toolbar_state(ui.ctx());
             if let Some(action) = toolbar::menu_bar(ui, &toolbar_state) { self.toolbar_action(action, ui.ctx()); }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new(branding::APP_NAME).size(23.0).strong());
+                let compact = ui.available_width() < 800.0;
+                if compact { ui.spacing_mut().item_spacing.x = 5.0; }
+                studio_icon::show(ui, if compact { 26.0 } else { 34.0 });
+                ui.heading(RichText::new(branding::APP_NAME).size(if compact { 20.0 } else { 23.0 }).strong());
                 ui.add_space(6.0);
                 egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(15)
                     .inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
@@ -1851,8 +1887,13 @@ impl LabelApp {
             });
             if self.show_about {
                 egui::Window::new(format!("About {}", branding::APP_NAME)).open(&mut self.show_about).show(ui.ctx(), |ui| {
-                    ui.strong(branding::APP_NAME);
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.horizontal(|ui| {
+                        studio_icon::show(ui, 50.0);
+                        ui.vertical(|ui| {
+                            ui.strong(branding::APP_NAME);
+                            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                        });
+                    });
                     ui.small("Copyright (c) 2026 dymo-420p-rust contributors.");
                     ui.label("Uses the bundled DYMO Connect SDK and the Windows printer driver.");
                 });
@@ -2088,11 +2129,17 @@ impl LabelApp {
                     ui.ctx().request_repaint_after(due.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(100)));
                 }
             }
+            self.app_update_notice_ui(ui.ctx());
     }
 }
 
 impl eframe::App for LabelApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // logic also runs when the editor is hidden or minimised.
+        if self.tray.is_some() { self.poll_printer(ctx); }
+        if let Some(command) = self.tray.as_ref().and_then(tray_menu::Tray::next) {
+            self.tray_action(command, ctx);
+        }
         // eframe runs this hook even when a minimised window does not draw.
         if self.allow_close || !ctx.input(|input| input.viewport().close_requested()) {
             return;
@@ -2262,42 +2309,8 @@ fn built_in_template(width: u8) -> Option<String> {
     path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
-fn create_tray(ctx: &egui::Context) -> Result<tray_icon::TrayIcon, String> {
-    use tray_icon::{menu::{Menu, MenuItem, MenuEvent}, Icon, TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState};
-    // Tray icons are normally only 16–24 pixels wide: use a simplified 420P
-    // silhouette rather than shrinking the detailed full-size shortcut icon.
-    let mut image = image::RgbaImage::new(32, 32);
-    for y in 0_i32..32 { for x in 0_i32..32 {
-        let dx = x - 16; let dy = y - 16;
-        if dx * dx + dy * dy <= 225 { image.put_pixel(x as u32, y as u32, image::Rgba([27, 126, 76, 255])); }
-        if (9..=23).contains(&x) && (4..=28).contains(&y) { image.put_pixel(x as u32, y as u32, image::Rgba([242, 244, 239, 255])); }
-        if (11..=21).contains(&x) && (6..=26).contains(&y) { image.put_pixel(x as u32, y as u32, image::Rgba([35, 39, 43, 255])); }
-        if (12..=20).contains(&x) && (7..=12).contains(&y) { image.put_pixel(x as u32, y as u32, image::Rgba([161, 220, 220, 255])); }
-        if [13, 16, 19].contains(&x) && [16, 19, 22, 25].contains(&y) { image.put_pixel(x as u32, y as u32, image::Rgba([242, 244, 239, 255])); }
-    }}
-    let icon = Icon::from_rgba(image.into_raw(), 32, 32).map_err(|e| e.to_string())?;
-    let menu = Menu::new();
-    let open = MenuItem::new("Open", true, None);
-    let quit = MenuItem::new("Quit", true, None);
-    menu.append_items(&[&open, &quit]).map_err(|e| e.to_string())?;
-    let open_id = open.id().clone(); let quit_id = quit.id().clone();
-    let context = ctx.clone();
-    TrayIconEvent::set_event_handler(Some(move |event| {
-        if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
-            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            context.send_viewport_cmd(egui::ViewportCommand::Focus);
-            context.request_repaint();
-        }
-    }));
-    let context = ctx.clone();
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-        if event.id == open_id {
-            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            context.send_viewport_cmd(egui::ViewportCommand::Focus);
-            context.request_repaint();
-        } else if event.id == quit_id { context.send_viewport_cmd(egui::ViewportCommand::Close); context.request_repaint(); }
-    })));
-    TrayIconBuilder::new().with_icon(icon).with_menu(Box::new(menu)).with_tooltip(branding::APP_NAME).build().map_err(|e| e.to_string())
+fn create_tray(ctx: &egui::Context) -> Result<tray_menu::Tray, String> {
+    tray_menu::Tray::new(ctx)
 }
 
 fn main() -> eframe::Result {
@@ -2306,8 +2319,8 @@ fn main() -> eframe::Result {
         Ok(updater::Startup::Exit) => return Ok(()),
         Err(error) => { updater::show_error(&error); return Ok(()); }
     };
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/printer-420p-v6.png"))
-        .expect("bundled DYMO icon must be a valid PNG");
+    let icon = eframe::icon_data::from_png_bytes(studio_icon::PNG)
+        .expect("bundled Studio icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(std::sync::Arc::new(icon))
@@ -2354,6 +2367,27 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+    #[test]
+    fn tray_commands_respect_unsaved_work_and_pending_actions() {
+        use tray_menu::Command;
+        let mut app = LabelApp { text: "Work in progress".into(), ..Default::default() };
+        let ctx = egui::Context::default();
+        app.tray_action(Command::New, &ctx);
+        assert!(matches!(app.pending_document_action, Some(PendingDocumentAction::New)));
+        app.tray_action(Command::Convert, &ctx);
+        assert!(!app.label_converter.open);
+        app.pending_document_action = None;
+        app.tray_action(Command::Recent("nonexistent-test-label.420p".into()), &ctx);
+        assert!(app.file_status.contains("no longer available"));
+        app.tray_action(Command::Convert, &ctx);
+        assert!(app.label_converter.open);
+        app.tray_action(Command::Settings, &ctx);
+        assert!(app.show_preferences);
+        app.tray_action(Command::About, &ctx);
+        assert!(app.show_about);
+        assert_eq!(app.text, "Work in progress");
+    }
+
     #[test]
     fn printer_status_updates_do_not_change_the_label_or_retain_stale_details() {
         let mut app = LabelApp { text: "Keep this label".into(), ..Default::default() };
@@ -3113,7 +3147,8 @@ mod project_tests {
                 let rect = |name| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name))).unwrap();
                 let canvas = rect("test-workspace-rect");
                 let label = rect("test-label-preview-rect");
-                assert!(screen.contains_rect(canvas) && screen.contains_rect(rect("test-print-rect")));
+                let print = rect("test-print-rect");
+                assert!(screen.contains_rect(canvas) && screen.contains_rect(print), "{theme:?}: screen {screen:?}, canvas {canvas:?}, print {print:?}");
                 let ruler = if rulers { 36.0 } else { 0.0 };
                 assert!((label.center().x - ruler / 2.0 - canvas.center().x).abs() < 1.0);
                 if fit {
