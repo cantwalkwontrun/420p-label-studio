@@ -14,6 +14,12 @@ pub struct SequencePlan {
 /// Materialise the counters for one to 100 labels, checking the entire sequence
 /// before returning. Non-counter objects are preserved unchanged.
 pub fn plan(objects: &[Value], count: u16) -> Result<SequencePlan, String> {
+    plan_range(objects, count, 0..count)
+}
+
+/// Validate the full sequence even if only one preview row is needed.
+pub fn plan_range(objects: &[Value], count: u16, rows: std::ops::Range<u16>) -> Result<SequencePlan, String> {
+    if rows.end > count || rows.start > rows.end { return Err("Select a batch row.".into()); }
     if !(1..=100).contains(&count) { return Err("Choose between 1 and 100 labels.".into()); }
     if objects.len() > 50 { return Err("A label can contain at most 50 additional objects.".into()); }
     let mut counters = Vec::new();
@@ -31,8 +37,8 @@ pub fn plan(objects: &[Value], count: u16) -> Result<SequencePlan, String> {
         counters.push((index, start, increment));
     }
     if counters.is_empty() { return Err("There is no counter to sequence.".into()); }
-    let mut labels = Vec::with_capacity(count as usize);
-    for number in 0..count {
+    let mut labels = Vec::with_capacity(rows.len());
+    for number in rows {
         let mut label = objects.to_vec();
         for &(index, start, increment) in &counters {
             label[index]["startAt"] = json!(start + increment * i64::from(number));

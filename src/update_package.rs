@@ -71,18 +71,27 @@ pub fn package(repository: &str, version: &str, tag: &str, value: &serde_json::V
 pub fn valid_hash(value: &str) -> bool { value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) }
 
 pub fn hash_file(path: &Path) -> Result<String, String> {
+    hash_file_cancellable(path, &AtomicBool::new(false))
+}
+
+fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|e| format!("Cannot read update file: {e}"))?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        cancelled(cancel)?;
         let count = file.read(&mut buffer).map_err(|e| format!("Cannot verify update file: {e}"))?;
         if count == 0 { break; }
         hash.update(&buffer[..count]);
     }
+    Ok(finish_hash(hash))
+}
+
+fn finish_hash(hash: Sha256) -> String {
     use std::fmt::Write as _;
     let mut result = String::with_capacity(64);
     for byte in hash.finalize() { write!(&mut result, "{byte:02x}").expect("writing into a String cannot fail"); }
-    Ok(result)
+    result
 }
 
 pub fn install_directory() -> Result<PathBuf, String> {
@@ -240,6 +249,15 @@ pub fn validate_records(files: &[FileRecord]) -> Result<(), String> {
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> { if cancel.load(Ordering::Acquire) { Err("Update download cancelled.".into()) } else { Ok(()) } }
 
+fn download_progress(asset: &Asset, progress: &impl Fn(String, u64, u64)) -> impl FnMut(u64) {
+    let mut last = None;
+    move |received| {
+        if last.replace(received) != Some(received) {
+            progress(format!("Downloading {}", asset.name), received, asset.bytes);
+        }
+    }
+}
+
 fn download(asset: &Asset, path: &Path, cancel: &AtomicBool, progress: &impl Fn(String, u64, u64)) -> Result<(), String> {
     cancelled(cancel)?;
     let curl = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows directory is unavailable.")?).join("System32/curl.exe");
@@ -247,6 +265,7 @@ fn download(asset: &Asset, path: &Path, cancel: &AtomicBool, progress: &impl Fn(
         .args(["--disable", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--connect-timeout", "5", "--max-time", "180", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", &asset.bytes.to_string(), "--user-agent", "420P-Label-Studio-Updater", "--output"])
         .arg(path).args(["--url", &asset.url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Cannot start the update download: {e}"))?;
     let start = std::time::Instant::now();
+    let mut report = download_progress(asset, progress);
     loop {
         let received = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if cancel.load(Ordering::Acquire) || start.elapsed() > std::time::Duration::from_secs(190) || received > asset.bytes {
@@ -254,7 +273,7 @@ fn download(asset: &Asset, path: &Path, cancel: &AtomicBool, progress: &impl Fn(
             cancelled(cancel)?;
             return Err("The update download exceeded its time or size limit.".into());
         }
-        progress(format!("Downloading {}", asset.name), received, asset.bytes);
+        report(received);
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(Some(_)) => return Err("The update download failed. Check the connection and try again.".into()),
@@ -263,9 +282,10 @@ fn download(asset: &Asset, path: &Path, cancel: &AtomicBool, progress: &impl Fn(
         }
     }
     cancelled(cancel)?;
-    if fs::metadata(path).map_err(|e| e.to_string())?.len() != asset.bytes || hash_file(path)? != asset.sha256 {
+    if fs::metadata(path).map_err(|e| e.to_string())?.len() != asset.bytes || hash_file_cancellable(path, cancel)? != asset.sha256 {
         return Err("The downloaded update did not match GitHub's SHA-256 digest. Nothing was installed.".into());
     }
+    report(asset.bytes);
     Ok(())
 }
 
@@ -283,6 +303,28 @@ fn verify_checksum(text: &str, archive: &Asset) -> Result<(), String> {
     Ok(())
 }
 
+fn copy_entry(input: impl Read, output: &mut impl Write, size: u64, cancel: &AtomicBool) -> Result<String, String> {
+    // Read one extra byte to detect overlong streams and trigger ZIP CRC validation at EOF.
+    let mut stream = input.take(size + 1);
+    let mut remaining = size;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        cancelled(cancel)?;
+        let count = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Update extraction failed: {e}")),
+        };
+        remaining = remaining.checked_sub(count as u64).ok_or("An extracted update file has the wrong size.")?;
+        output.write_all(&buffer[..count]).map_err(|e| format!("Update extraction failed: {e}"))?;
+        hash.update(&buffer[..count]);
+    }
+    if remaining != 0 { return Err("An extracted update file has the wrong size.".into()); }
+    Ok(finish_hash(hash))
+}
+
 fn extract(archive: &Path, payload: &Path, cancel: &AtomicBool) -> Result<Vec<FileRecord>, String> {
     cancelled(cancel)?;
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
@@ -294,7 +336,7 @@ fn extract(archive: &Path, payload: &Path, cancel: &AtomicBool) -> Result<Vec<Fi
     let mut total = 0u64;
     for index in 0..zip.len() {
         cancelled(cancel)?;
-        let mut entry = zip.by_index(index).map_err(|e| format!("Cannot read update ZIP: {e}"))?;
+        let entry = zip.by_index(index).map_err(|e| format!("Cannot read update ZIP: {e}"))?;
         let name = std::str::from_utf8(entry.name_raw()).map_err(|_| "The update contains invalid file names.")?.to_owned();
         if entry.is_dir() {
             let dir = name.strip_suffix('/').ok_or("Invalid update directory.")?;
@@ -318,10 +360,10 @@ fn extract(archive: &Path, payload: &Path, cancel: &AtomicBool) -> Result<Vec<Fi
         let target = checked_target(payload, &name, true)?;
         if target != payload.join(path) { return Err("Invalid extracted update path.".into()); }
         let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| e.to_string())?;
-        let copied = std::io::copy(&mut (&mut entry).take(MAX_EXPANDED + 1), &mut output).map_err(|e| format!("Update extraction failed: {e}"))?;
-        if copied != entry.size() { return Err("An extracted update file has the wrong size.".into()); }
+        let bytes = entry.size();
+        let sha256 = copy_entry(entry, &mut output, bytes, cancel)?;
         output.flush().and_then(|_| output.sync_all()).map_err(|e| e.to_string())?;
-        files.push(FileRecord { path: name, bytes: copied, sha256: hash_file(&target)? });
+        files.push(FileRecord { path: name, bytes, sha256 });
     }
     validate_records(&files)?;
     for name in [APP_EXE, "sdk/DymoBridge.exe", "licences/index.json", "COPYRIGHT.txt", "THIRD-PARTY-NOTICES.txt"] {
@@ -437,6 +479,35 @@ mod tests {
         let mut value = assets(); let duplicate = value["assets"][0].clone(); value["assets"].as_array_mut().unwrap().push(duplicate);
         assert!(package(repo, "1.2.3", "v1.2.3", &value).is_none());
         assert!(package(repo, "1.2.3", "v1.2.3", &serde_json::json!({})).is_none());
+    }
+    #[test] fn stalled_download_does_not_repeat_progress() {
+        let asset = package(crate::app_updates::DEFAULT_REPOSITORY, "1.2.3", "v1.2.3", &assets()).unwrap().archive;
+        let events = std::cell::RefCell::new(Vec::new());
+        let notify = |_, received, _| events.borrow_mut().push(received);
+        let mut report = download_progress(&asset, &notify);
+        for bytes in [0, 0, 25, 25, 25, 100, 100] { report(bytes); }
+        assert_eq!(*events.borrow(), [0, 25, 100]);
+    }
+    #[test] fn entry_copy_rejects_short_and_long_streams_and_honours_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut oversized = &b"excess"[..];
+        let mut output = Vec::new();
+        assert!(copy_entry(&mut oversized, &mut output, 2, &cancel).is_err());
+        assert_eq!(oversized, b"ess");
+        assert!(output.len() <= 2);
+        assert!(copy_entry(&b"a"[..], &mut output, 2, &cancel).is_err());
+        struct StopAfterWrite<'a>(&'a AtomicBool);
+        impl Write for StopAfterWrite<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut input = std::io::repeat(1).take(128 * 1024);
+        let error = copy_entry(&mut input, &mut StopAfterWrite(&cancel), 128 * 1024, &cancel).unwrap_err();
+        assert!(error.contains("cancelled"));
+        assert!(input.limit() > 0);
     }
     #[test] fn checksum_requires_one_exact_archive_match() {
         let asset = package(crate::app_updates::DEFAULT_REPOSITORY, "1.2.3", "v1.2.3", &assets()).unwrap().archive;

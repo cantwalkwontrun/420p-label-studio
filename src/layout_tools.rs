@@ -345,10 +345,19 @@ impl LayoutState {
                 let index = self.items.iter().position(|item| item.selected).unwrap();
                 let item = &mut self.items[index];
                 ui.add_enabled_ui(editable, |ui| {
-                    ui.horizontal(|ui| { ui.label("X (mm)"); changed |= ui.add(egui::DragValue::new(&mut item.x).range(0.0..=MAX_LENGTH_MM).speed(0.1)).changed(); });
-                    ui.horizontal(|ui| { ui.label("Y (mm)"); changed |= ui.add(egui::DragValue::new(&mut item.y).range(0.0..=MAX_HEIGHT_MM).speed(0.1)).changed(); });
-                    ui.horizontal(|ui| { ui.label("Width (mm)"); changed |= ui.add(egui::DragValue::new(&mut item.width).range(0.01..=MAX_LENGTH_MM).speed(0.1)).changed(); });
-                    ui.horizontal(|ui| { ui.label("Height (mm)"); changed |= ui.add(egui::DragValue::new(&mut item.height).range(0.01..=MAX_HEIGHT_MM).speed(0.1)).changed(); });
+                    // SDK geometry can need repair. Apply limits only to explicit edits.
+                    for (label, value, range) in [
+                        ("X (mm)", &mut item.x, 0.0..=MAX_LENGTH_MM),
+                        ("Y (mm)", &mut item.y, 0.0..=MAX_HEIGHT_MM),
+                        ("Width (mm)", &mut item.width, 0.01..=MAX_LENGTH_MM),
+                        ("Height (mm)", &mut item.height, 0.01..=MAX_HEIGHT_MM),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            changed |= ui.add(egui::DragValue::new(value).range(range)
+                                .clamp_existing_to_range(false).speed(0.1)).changed();
+                        });
+                    }
                     changed |= ui.checkbox(&mut item.allow_overlap, "Allow intentional overlap").on_hover_text("Both overlapping objects must allow overlap.").changed();
                 });
             } else { ui.label("Select one object to edit its position and size."); }
@@ -357,7 +366,7 @@ impl LayoutState {
                     if ui.add_enabled(self.can_order(), egui::Button::new(caption)).clicked() { changed |= self.move_selected(action); }
                 }
             });
-            if let Err(error) = self.request_value() { ui.colored_label(egui::Color32::from_rgb(235, 160, 100), error); }
+            if let Err(error) = validate_request(&self.items) { ui.colored_label(egui::Color32::from_rgb(235, 160, 100), error); }
             if !self.confirm_reset {
                 if ui.add_enabled(editable, egui::Button::new("Reset to automatic layout…")).clicked() { self.confirm_reset = true; }
             } else {
@@ -480,6 +489,24 @@ mod tests {
         {"Name":"Extra1","Kind":"ShapeObject","Xmm":12.0,"Ymm":0.0,"WidthMm":4.0,"HeightMm":4.0,"Layer":1,"IsValid":true,"InCanvas":true},
         {"Name":"TextObject0","Kind":"TextObject","Xmm":0.0,"Ymm":0.0,"WidthMm":10.0,"HeightMm":4.0,"Layer":0,"IsValid":true,"InCanvas":true}
     ]) }
+
+    #[test]
+    fn inspecting_imported_geometry_does_not_clamp_it() {
+        let mut imported = snapshot();
+        imported[1]["Xmm"] = json!(-2.0);
+        imported[1]["Ymm"] = json!(-1.0);
+        imported[1]["WidthMm"] = json!(2100.0);
+        imported[1]["HeightMm"] = json!(0.005);
+        let mut state = LayoutState::default();
+        state.enable_manual(&imported).unwrap();
+        for locked in [true, false] {
+            state.set_locked(locked);
+            let before = state.clone();
+            egui::__run_test_ui(|ui| assert!(!state.ui(ui, None)));
+            assert_eq!(state, before);
+            assert!(state.request_value().is_err());
+        }
+    }
 
     #[test]
     fn failed_and_locked_drops_do_not_mutate_layout() {

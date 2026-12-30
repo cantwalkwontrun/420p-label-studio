@@ -3,6 +3,7 @@
 //! Commands which depend on an independent object model or other unavailable
 //! features stay disabled; their labels are retained to make the gaps clear.
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, Vec2};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -102,15 +103,37 @@ fn unsupported(ui: &mut egui::Ui, label: &str, why: &str) {
     ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(why);
 }
 
+// Resolve clicks against the displayed list even if another instance updates it.
+type RecentSnapshot = Arc<Vec<PathBuf>>;
+
+fn recent_id() -> egui::Id {
+    egui::Id::new("open-recent-menu")
+}
+
+pub fn recent_path(ctx: &egui::Context, index: usize) -> Option<PathBuf> {
+    ctx.data(|data| data.get_temp::<RecentSnapshot>(recent_id()))?.get(index).cloned()
+}
+
+fn recent_snapshot(ctx: &egui::Context) -> RecentSnapshot {
+    if let Some(paths) = ctx.data(|data| data.get_temp::<RecentSnapshot>(recent_id())) {
+        return paths;
+    }
+    let paths = Arc::new(crate::recents::load());
+    ctx.data_mut(|data| data.insert_temp(recent_id(), paths.clone()));
+    paths
+}
+
 /// Draw the six DYMO-style top menus and return the selected command, if any.
 pub fn menu_bar(ui: &mut egui::Ui, state: &ToolbarState) -> Option<Action> {
     let mut action = None;
+    let mut recent_open = false;
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
             command(ui, "New                 Ctrl+N", true, "", Action::New, &mut action);
             command(ui, "Open…               Ctrl+O", true, "", Action::Open, &mut action);
             ui.menu_button("Open recent", |ui| {
-                let recent = crate::recents::load();
+                recent_open = true;
+                let recent = recent_snapshot(ui.ctx());
                 if recent.is_empty() { ui.label("No recent labels"); }
                 for (index, path) in recent.iter().enumerate() {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -119,7 +142,7 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &ToolbarState) -> Option<Action> {
                 if !recent.is_empty() { ui.separator(); command(ui, "Clear recent list", true, "", Action::ClearRecents, &mut action); }
             });
             command(ui, "Save                 Ctrl+S", state.can_save, "Wait for the current label operation to finish.", Action::Save, &mut action);
-            command(ui, "Save as…      Ctrl+Shift+S", true, "", Action::SaveAs, &mut action);
+            command(ui, "Save as…      Ctrl+Shift+S", state.can_save, "Wait for the current label operation to finish.", Action::SaveAs, &mut action);
             command(ui, "Export DYMO label…", state.can_export, "Generate a current label preview first.", Action::ExportDymo, &mut action);
             command(ui, "Convert labels…", true, "", Action::ConvertDymo, &mut action);
             ui.separator();
@@ -209,7 +232,22 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &ToolbarState) -> Option<Action> {
             command(ui, "About", state.can_show_about, "About information is not available yet.", Action::About, &mut action);
         });
     });
+    if !recent_open || action == Some(Action::ClearRecents) {
+        ui.ctx().data_mut(|data| data.remove::<RecentSnapshot>(recent_id()));
+    }
     action
+}
+
+#[test]
+fn recent_action_uses_the_displayed_snapshot() {
+    let ctx = egui::Context::default();
+    let displayed = Arc::new(vec![PathBuf::from("shown.420p")]);
+    ctx.data_mut(|data| data.insert_temp(recent_id(), displayed.clone()));
+    assert!(Arc::ptr_eq(&recent_snapshot(&ctx), &displayed));
+    assert_eq!(recent_path(&ctx, 0), Some(displayed[0].clone()));
+    assert_eq!(recent_path(&ctx, 1), None);
+    ctx.data_mut(|data| data.remove::<RecentSnapshot>(recent_id()));
+    assert_eq!(recent_path(&ctx, 0), None);
 }
 
 #[derive(Clone, Copy)]

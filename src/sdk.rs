@@ -1,4 +1,10 @@
-use std::{io::Write, os::windows::process::CommandExt, path::PathBuf, process::{Command, Stdio}};
+use std::{
+    io::{self, Read, Write},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    time::Duration,
+};
 use base64::Engine;
 use wait_timeout::ChildExt;
 
@@ -57,16 +63,12 @@ impl DeviceStatus {
 }
 
 pub fn device_status() -> Result<DeviceStatus, String> {
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe");
+    let bridge = installed_bridge()?;
     read_device_status(bridge, serde_json::json!({"action":"device-status"}))
 }
 
 fn read_device_status(bridge: PathBuf, request: serde_json::Value) -> Result<DeviceStatus, String> {
-    let mut child = Command::new(bridge).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start DYMO status reader: {e}"))?;
-    child.stdin.take().ok_or("Cannot open SDK input")?.write_all(request.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    let output = wait_child(child, std::time::Duration::from_secs(15))?;
-    if !output.status.success() { return Err("The DYMO SDK could not read printer details.".into()); }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let value = bridge_query(bridge, request, "The DYMO SDK could not read printer details.")?;
     DeviceStatus::parse(&value)
 }
 
@@ -119,38 +121,86 @@ pub fn test_snapshot() -> std::sync::Arc<PrintSnapshot> {
     std::sync::Arc::new(PrintSnapshot { template_base64: String::new(), image: None, width: 9, bold: false, italic: false, underline: false, font: "Segoe UI".into(), align: "Center".into(), layout: None, threshold_image_blank: false, native: None, preserve_template_formatting: false })
 }
 
-pub(crate) fn wait_child(mut child: std::process::Child, timeout: std::time::Duration) -> Result<std::process::Output, String> {
-    use std::io::Read;
-    let stdout = child.stdout.take().ok_or("SDK output unavailable")?;
-    let stderr = child.stderr.take().ok_or("SDK errors unavailable")?;
-    let out = std::thread::spawn(move || { let mut data = Vec::new(); stdout.take(32 * 1024 * 1024).read_to_end(&mut data).map(|_| data) });
-    let err = std::thread::spawn(move || { let mut data = Vec::new(); stderr.take(64 * 1024).read_to_end(&mut data).map(|_| data) });
-    let status = match child.wait_timeout(timeout).map_err(|e| e.to_string())? {
-        Some(status) => status,
-        None => { let _ = child.kill(); let _ = child.wait(); let _ = out.join(); let _ = err.join(); return Err("DYMO SDK did not respond in time.".into()); }
+const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
+const MAX_DIAGNOSTICS: u64 = 64 * 1024;
+
+// Keep draining beyond the retention limit so a verbose child can finish.
+// A truncated JSON response is never usable, whereas stderr is diagnostic.
+fn drain_pipe(mut pipe: impl Read, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    pipe.by_ref().take(limit).read_to_end(&mut data)?;
+    let excess = io::copy(&mut pipe, &mut io::sink())?;
+    Ok((data, excess != 0))
+}
+
+fn terminate_child(child: &mut Child) -> Result<(), String> {
+    child.kill().map_err(|e| format!("Cannot stop the child process: {e}"))?;
+    child.wait().map_err(|e| format!("Cannot reap the child process: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn wait_child(mut child: Child, timeout: Duration) -> Result<Output, String> {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        terminate_child(&mut child)?;
+        return Err("SDK output pipes unavailable".into());
     };
-    let stdout = out.join().map_err(|_| "SDK output reader stopped")?.map_err(|e| e.to_string())?;
-    let stderr = err.join().map_err(|_| "SDK error reader stopped")?.map_err(|e| e.to_string())?;
-    Ok(std::process::Output { status, stdout, stderr })
+    let out = std::thread::spawn(move || drain_pipe(stdout, MAX_OUTPUT));
+    let err = std::thread::spawn(move || drain_pipe(stderr, MAX_DIAGNOSTICS));
+    let status = match child.wait_timeout(timeout) {
+        Ok(Some(status)) => status,
+        failure => {
+            // Do not join workers against a still-running child if termination fails.
+            terminate_child(&mut child)?;
+            let _ = out.join();
+            let _ = err.join();
+            return Err(match failure {
+                Err(e) => format!("Cannot wait for the child process: {e}"),
+                _ => "DYMO SDK did not respond in time.".into(),
+            });
+        }
+    };
+    let (stdout, stderr) = (out.join(), err.join());
+    let (stdout, overflow) = stdout.map_err(|_| "SDK output reader stopped")?.map_err(|e| e.to_string())?;
+    let (stderr, _) = stderr.map_err(|_| "SDK error reader stopped")?.map_err(|e| e.to_string())?;
+    if overflow {
+        return Err("SDK response exceeded the 32 MiB limit.".into());
+    }
+    Ok(Output { status, stdout, stderr })
+}
+
+pub(crate) fn start_bridge(bridge: PathBuf) -> Result<Child, String> {
+    Command::new(bridge)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("Cannot start DYMO SDK: {e}"))
+}
+
+pub(crate) fn send_request(mut child: Child, body: Vec<u8>, timeout: Duration) -> Result<Output, String> {
+    let Some(mut stdin) = child.stdin.take() else {
+        terminate_child(&mut child)?;
+        return Err("Cannot open SDK input".into());
+    };
+    let writer = std::thread::spawn(move || stdin.write_all(&body));
+    let output = wait_child(child, timeout)?;
+    writer.join().map_err(|_| "SDK input writer stopped")?
+        .map_err(|e| format!("Cannot send label to DYMO SDK: {e}"))?;
+    Ok(output)
+}
+
+fn bridge_query(bridge: PathBuf, request: serde_json::Value, failure: &str) -> Result<serde_json::Value, String> {
+    let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let output = send_request(start_bridge(bridge)?, body, Duration::from_secs(15))?;
+    if !output.status.success() { return Err(failure.into()); }
+    serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
 }
 
 pub fn usb_present() -> Result<bool, String> {
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe");
-    let mut child = Command::new(bridge).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start DYMO SDK: {e}"))?;
-    child.stdin.take().ok_or("Cannot open SDK input")?.write_all(br#"{"action":"usb-presence"}"#).map_err(|e| e.to_string())?;
-    let out = wait_child(child, std::time::Duration::from_secs(15))?;
-    if !out.status.success() { return Err("Cannot verify USB printer".into()); }
-    let result: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let result = bridge_query(installed_bridge()?, serde_json::json!({"action":"usb-presence"}), "Cannot verify USB printer")?;
     result["usbPresent"].as_bool().ok_or_else(|| "USB status unavailable".into())
 }
 
 pub fn installed_fonts() -> Result<Vec<String>, String> {
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe");
-    let mut child = Command::new(bridge).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start DYMO SDK: {e}"))?;
-    child.stdin.take().ok_or("Cannot open SDK input")?.write_all(br#"{"action":"fonts"}"#).map_err(|e| e.to_string())?;
-    let out = wait_child(child, std::time::Duration::from_secs(15))?;
-    if !out.status.success() { return Err("Cannot list installed fonts".into()); }
-    let result: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let result = bridge_query(installed_bridge()?, serde_json::json!({"action":"fonts"}), "Cannot list installed fonts")?;
     let fonts = result["fonts"].as_array().ok_or("Font list unavailable")?.iter().filter_map(|v| v.as_str()).filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)).map(str::to_owned).collect::<Vec<_>>();
     if fonts.is_empty() { Err("No installed fonts found".into()) } else { Ok(fonts) }
 }
@@ -158,7 +208,12 @@ pub fn installed_fonts() -> Result<Vec<String>, String> {
 fn editor_bridge() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Ok(path) = std::env::var("DYMO_TEST_BRIDGE") { return Ok(PathBuf::from(path)); }
-    Ok(std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe"))
+    installed_bridge()
+}
+
+pub(crate) fn installed_bridge() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(exe.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe"))
 }
 
 /// Editor and SDK use the same image bytes even during a same-path refresh.
@@ -239,7 +294,7 @@ pub(crate) fn native_preview(native: crate::native_labels::NativeLabel) -> Resul
 }
 
 pub fn preview_snapshot(snapshot: std::sync::Arc<PrintSnapshot>, text: String, objects: Vec<serde_json::Value>) -> Result<Preview, String> {
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe");
+    let bridge = installed_bridge()?;
     preview_snapshot_with_bridge(bridge, snapshot, text, objects, false)
 }
 
@@ -261,7 +316,11 @@ fn preview_snapshot_with_bridge(bridge: PathBuf, snapshot: std::sync::Arc<PrintS
     let object_layouts = result["objectLayouts"].as_array().cloned().unwrap_or_default();
     let all_layouts = result["allLayouts"].as_array().cloned();
     let design_image = result["designPreview"].as_str().and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
-        .and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|image| image.to_rgba8())
+        .and_then(|bytes| {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+            reader.limits(image_limits());
+            reader.decode().ok()
+        }).map(image::DynamicImage::into_rgba8)
         .filter(|image| image.width() <= 4096 && image.height() <= 4096 && u64::from(image.width()) * u64::from(image.height()) <= 16_000_000);
     let empty_primary_text = result["emptyPrimaryText"].as_str().map(str::to_owned);
     let threshold_image_blank = snapshot.threshold_image_blank;
@@ -274,13 +333,13 @@ fn preview_snapshot_with_bridge(bridge: PathBuf, snapshot: std::sync::Arc<PrintS
     let has_ink = result["hasInk"].as_bool().ok_or("Print mask missing from SDK response")?;
     let counter_marks = serde_json::from_value(result["counterMarks"].take())
         .map_err(|_| "Invalid counter marks from SDK")?;
-    Ok(Preview { has_ink, counter_marks, paper: image::Rgba(paper), print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
+    Ok(Preview { has_ink, counter_marks, paper: image::Rgba(paper), print_issue, image: image::load_from_memory(&bytes).map_err(|e| e.to_string())?.into_rgba8(), design_image, dimensions_mm, printable_dimensions_mm, printable_origin_mm, adjusted_objects, object_layouts, all_layouts, empty_primary_text, threshold_image_blank, objects, snapshot })
 }
 
 pub fn print_snapshot(snapshot: &PrintSnapshot, text: String, copies: u16, objects: Vec<serde_json::Value>) -> Result<(), String> {
     let _access = crate::dymo_service::PRINTER_ACCESS.lock().map_err(|_| "Printer access state unavailable.")?;
     if !usb_present()? { return Err("The 420P USB device is disconnected.".into()); }
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Missing application folder")?.join("sdk").join("DymoBridge.exe");
+    let bridge = installed_bridge()?;
     let result = request_snapshot(bridge, "print", snapshot, text, copies, objects, false)?;
     if result["ok"].as_bool() != Some(true) { return Err("DYMO did not confirm the job".into()); }
     Ok(())
@@ -335,14 +394,10 @@ fn make_snapshot(source: LabelSource, layout: Option<Vec<serde_json::Value>>) ->
 
 fn request_snapshot(bridge: PathBuf, action: &str, snapshot: &PrintSnapshot, text: String, copies: u16, objects: Vec<serde_json::Value>, include_design: bool) -> Result<serde_json::Value, String> {
     let request = serde_json::json!({"action":action, "templateBase64":snapshot.template_base64, "text":if snapshot.native.as_ref().is_some_and(|n| n.text == text) { None } else { Some(text) }, "nativeTemplate":snapshot.native.is_some(), "preserveTemplateFormatting":snapshot.preserve_template_formatting, "image":snapshot.image, "width":snapshot.width, "copies":copies, "bold":snapshot.bold, "italic":snapshot.italic, "underline":snapshot.underline, "font":snapshot.font, "align":snapshot.align, "objects":objects, "includeDesign":include_design, "layout":snapshot.layout});
-    let mut child = Command::new(bridge).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start DYMO SDK: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("Cannot open SDK input")?;
-    let body = request.to_string().into_bytes();
-    let writer = std::thread::spawn(move || stdin.write_all(&body));
-    let output = wait_child(child, std::time::Duration::from_secs(30));
-    let write_result = writer.join().map_err(|_| "SDK input writer stopped" )?;
-    let out = output.map_err(|e| if action == "print" { format!("{e} The job may have been submitted; check the print queue before retrying.") } else { e })?;
-    write_result.map_err(|e| format!("Cannot send label to DYMO SDK: {e}"))?;
+    let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    drop(request);
+    let out = send_request(start_bridge(bridge)?, body, Duration::from_secs(30))
+        .map_err(|e| if action == "print" { format!("{e} The job may have been submitted; check the print queue before retrying.") } else { e })?;
     if !out.status.success() {
         let message = serde_json::from_slice::<serde_json::Value>(&out.stderr).ok().and_then(|value| value["error"].as_str().map(str::to_owned))
             .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
@@ -352,13 +407,19 @@ fn request_snapshot(bridge: PathBuf, action: &str, snapshot: &PrintSnapshot, tex
     Ok(result)
 }
 
-pub(crate) fn prepare_image(path: &str, monochrome: bool, cutoff: u8) -> Result<image::RgbaImage, String> {
-    let mut reader = image::ImageReader::open(path).map_err(|e| format!("Cannot open image: {e}"))?;
+fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096); limits.max_image_height = Some(4096); limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
+    limits
+}
+
+pub(crate) fn prepare_image(path: &str, monochrome: bool, cutoff: u8) -> Result<image::RgbaImage, String> {
+    let mut reader = image::ImageReader::open(path).map_err(|e| format!("Cannot open image: {e}"))?;
+    reader.limits(image_limits());
     let data = reader.decode().map_err(|e| format!("Cannot decode image: {e}"))?;
-    Ok(if monochrome { crate::monochrome::threshold(&data, cutoff) } else { data.to_rgba8() })
+    let mut pixels = data.into_rgba8();
+    if monochrome { crate::monochrome::threshold_in_place(&mut pixels, cutoff); }
+    Ok(pixels)
 }
 
 #[cfg(test)]
@@ -448,7 +509,7 @@ mod tests {
         let root = std::env::var_os("SystemRoot").unwrap();
         Command::new(PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
             .creation_flags(0x08000000).args(["-NoProfile", "-NonInteractive", "-Command", command])
-            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
     #[test]
     fn prepared_image_preserves_colour_and_supports_monochrome() {
@@ -464,6 +525,27 @@ mod tests {
         assert_eq!(mono.get_pixel(1, 0).0, [255, 255, 255, 255]);
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn bounded_reader_drains_excess_without_mistaking_exact_limit_for_overflow() {
+        let mut pipe = &b"abcdef"[..];
+        let (prefix, overflow) = drain_pipe(&mut pipe, 3).unwrap();
+        assert_eq!(prefix, b"abc");
+        assert!(overflow && pipe.is_empty());
+        assert!(!drain_pipe(&b"abc"[..], 3).unwrap().1);
+    }
+
+    #[test]
+    fn child_timeout_covers_blocked_input_and_large_diagnostics_are_drained() {
+        let slow = powershell("Start-Sleep -Seconds 5");
+        let error = send_request(slow, vec![0; 1024 * 1024], Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("did not respond in time"));
+        let noisy = powershell("[Console]::Error.Write(('x' * 200000)); [Console]::Out.Write('done')");
+        let output = wait_child(noisy, Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done");
+        assert_eq!(output.stderr.len(), MAX_DIAGNOSTICS as usize);
+    }
+
     #[test]
     fn child_output_is_drained_and_hangs_are_bounded() {
         let large = wait_child(powershell("[Console]::Out.Write(('x' * 100000))"), std::time::Duration::from_secs(10)).unwrap();

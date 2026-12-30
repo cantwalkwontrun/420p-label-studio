@@ -156,7 +156,9 @@ internal static class FeatureObjects
         if (label.GetPreviewLabel() is not { Length: > 0 }) throw new InvalidOperationException("DYMO could not render the objects.");
         if (!model.LayoutManager.IsValidRender) throw new InvalidOperationException("The label cannot be rendered with these objects.");
         var finalBounds = model.LayoutBounds;
-        var allObjects = model.LayoutManager.LabelObjects.ToList();
+        var finalWidth = finalBounds.Size.Width * MillimetresPerInch;
+        var finalHeight = finalBounds.Size.Height * MillimetresPerInch;
+        var overlapCandidates = deferOverlapValidation ? null : model.LayoutManager.LabelObjects.ToArray();
         var output = new List<FeatureObjectLayout>(created.Count);
         foreach (var (spec, obj) in created)
         {
@@ -167,20 +169,22 @@ internal static class FeatureObjects
             var y = (rect.Location.Y - finalBounds.Location.Y) * MillimetresPerInch;
             var width = rect.Size.Width * MillimetresPerInch;
             var height = rect.Size.Height * MillimetresPerInch;
-            var finalWidth = finalBounds.Size.Width * MillimetresPerInch;
-            var finalHeight = finalBounds.Size.Height * MillimetresPerInch;
             if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height) ||
                 x < -ToleranceMm || y < -ToleranceMm || width <= 0 || height <= 0 ||
                 x + width > finalWidth + ToleranceMm || y + height > finalHeight + ToleranceMm)
                 throw new InvalidOperationException($"DYMO placed object '{spec.Name}' outside the printable canvas.");
-            foreach (var other in allObjects.Where(o => !ReferenceEquals(o, obj)))
+            if (overlapCandidates is not null)
             {
-                if (emptyPrimaryText is not null && string.Equals(other.Name, emptyPrimaryText, StringComparison.OrdinalIgnoreCase)) continue;
-                var otherRect = other.Layout.Rect;
-                var overlapX = Math.Min(rect.Location.X + rect.Size.Width, otherRect.Location.X + otherRect.Size.Width) - Math.Max(rect.Location.X, otherRect.Location.X);
-                var overlapY = Math.Min(rect.Location.Y + rect.Size.Height, otherRect.Location.Y + otherRect.Size.Height) - Math.Max(rect.Location.Y, otherRect.Location.Y);
-                if (!deferOverlapValidation && overlapX * MillimetresPerInch > ToleranceMm && overlapY * MillimetresPerInch > ToleranceMm)
-                    throw new InvalidOperationException($"Object '{spec.Name}' overlaps '{other.Name}'; overlapping objects are not yet supported.");
+                foreach (var other in overlapCandidates)
+                {
+                    if (ReferenceEquals(other, obj)) continue;
+                    if (emptyPrimaryText is not null && string.Equals(other.Name, emptyPrimaryText, StringComparison.OrdinalIgnoreCase)) continue;
+                    var otherRect = other.Layout.Rect;
+                    var overlapX = Math.Min(rect.Location.X + rect.Size.Width, otherRect.Location.X + otherRect.Size.Width) - Math.Max(rect.Location.X, otherRect.Location.X);
+                    var overlapY = Math.Min(rect.Location.Y + rect.Size.Height, otherRect.Location.Y + otherRect.Size.Height) - Math.Max(rect.Location.Y, otherRect.Location.Y);
+                    if (overlapX * MillimetresPerInch > ToleranceMm && overlapY * MillimetresPerInch > ToleranceMm)
+                        throw new InvalidOperationException($"Object '{spec.Name}' overlaps '{other.Name}'; overlapping objects are not yet supported.");
+                }
             }
             var changed = Math.Abs(x - spec.Xmm) > ToleranceMm || Math.Abs(y - spec.Ymm) > ToleranceMm ||
                 Math.Abs(width - spec.WidthMm) > ToleranceMm || Math.Abs(height - spec.HeightMm) > ToleranceMm;

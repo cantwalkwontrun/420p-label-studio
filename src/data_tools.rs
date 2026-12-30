@@ -1,6 +1,6 @@
 //! Local CSV import and contact-list support.
 //!
-//! Contact files are chosen by the user and never uploaded. CSV import is
+//! Contact files are chosen by the user and never uploaded. CSV import
 //! deliberately separates preparing rows from printing; the caller must check
 //! the printer and preflight every row. Spreadsheet formats are not parsed here.
 use eframe::egui::{self, RichText};
@@ -13,7 +13,7 @@ const MAX_COLUMNS: usize = 256;
 const MAX_CELL_BYTES: usize = 64 * 1024;
 const MAX_CONTACTS: usize = 10_000;
 const MAX_LABEL_CHARS: usize = 500;
-const MAX_BATCH_ROWS: usize = 100;
+use crate::batch::MAX_JOBS as MAX_BATCH_ROWS;
 
 fn valid_xml_text(text: &str) -> bool {
     text.chars().all(|ch| {
@@ -91,7 +91,8 @@ impl CsvTable {
         format!("Column {}", column + 1)
     }
     pub fn row_text(&self, index: usize, headings: bool, selected: &[bool]) -> Result<String, String> {
-        let row = self.rows.get(index + usize::from(headings)).ok_or("That row no longer exists.")?;
+        let row = index.checked_add(usize::from(headings))
+            .and_then(|position| self.rows.get(position)).ok_or("That row no longer exists.")?;
         let parts = row.iter().enumerate().filter(|(i, value)| selected.get(*i).copied().unwrap_or(false) && !value.trim().is_empty()).map(|(_, value)| value.as_str()).collect::<Vec<_>>();
         if parts.is_empty() { return Err("Select a column containing text in this row.".into()); }
         let text = parts.join("\n");
@@ -209,6 +210,40 @@ impl Default for DataTools {
 }
 
 impl DataTools {
+    fn load_table(&mut self, table: CsvTable) {
+        let count = table.row_count(self.csv_has_headings);
+        self.csv_columns = vec![true; table.column_count()];
+        self.csv_row = 0;
+        self.csv_batch_start = 1;
+        self.csv_batch_end = count.clamp(1, MAX_BATCH_ROWS);
+        self.csv_status = format!("Loaded {count} rows.");
+        self.table = Some(table);
+    }
+
+    fn headings_changed(&mut self) {
+        let Some(table) = &self.table else { return };
+        let count = table.row_count(self.csv_has_headings);
+        let previous_count = table.row_count(!self.csv_has_headings);
+        // Keep a full batch complete, but don't widen an explicit subrange.
+        if self.csv_batch_start == 1 && self.csv_batch_end == previous_count.max(1) {
+            self.csv_batch_end = count.clamp(1, MAX_BATCH_ROWS);
+        }
+        self.csv_row = self.csv_row.min(count.saturating_sub(1));
+        self.csv_batch_start = self.csv_batch_start.clamp(1, count.max(1));
+        self.csv_batch_end = self.csv_batch_end.clamp(1, count.max(1));
+        self.csv_status = format!("Loaded {count} rows.");
+    }
+
+    fn switch_book(&mut self, book: ContactBook, message: &str) {
+        self.contacts = Some(book);
+        self.selected_contact = None;
+        self.edit_name.clear();
+        self.edit_address.clear();
+        self.edit_generation = self.edit_generation.wrapping_add(1);
+        self.draft_dirty = false;
+        self.contact_status = message.into();
+    }
+
     /// The parent should warn before exiting while this is true.
     #[cfg(test)]
     pub(crate) fn simulate_draft(&mut self) { self.draft_dirty = true; }
@@ -233,14 +268,15 @@ impl DataTools {
                 if ui.button("Choose data file…").clicked()
                     && let Some(path) = rfd::FileDialog::new().add_filter("CSV or TSV", &["csv", "tsv", "txt"]).pick_file() {
                         match CsvTable::read(&path, self.csv_delimiter) {
-                            Ok(table) => { self.csv_columns = vec![true; table.column_count()]; self.csv_row = 0; self.csv_batch_start = 1; self.csv_batch_end = table.row_count(self.csv_has_headings).clamp(1, MAX_BATCH_ROWS); self.csv_status = format!("Loaded {} rows.", table.row_count(self.csv_has_headings)); self.table = Some(table); }
+                            Ok(table) => self.load_table(table),
                             Err(error) => { self.csv_status = error; self.table = None; }
                         }
                     }
-                ui.checkbox(&mut self.csv_has_headings, "First row contains column headings");
+                if ui.checkbox(&mut self.csv_has_headings, "First row contains column headings").changed() {
+                    self.headings_changed();
+                }
                 if let Some(table) = &self.table {
                     let count = table.row_count(self.csv_has_headings);
-                    if count > 0 { self.csv_row = self.csv_row.min(count - 1); }
                     ui.label(format!("{} data rows", count));
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                         for col in 0..table.column_count() { ui.checkbox(&mut self.csv_columns[col], table.column_name(col, self.csv_has_headings)); }
@@ -253,8 +289,6 @@ impl DataTools {
                             Ok(text) => { ui.label(RichText::new(&text).small()); if ui.button("Append this row to label").clicked() { action = Some(DataAction::AppendText(text)); } }
                             Err(error) => { ui.label(error); }
                         }
-                        self.csv_batch_start = self.csv_batch_start.clamp(1, count);
-                        self.csv_batch_end = self.csv_batch_end.clamp(1, count);
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Batch rows");
@@ -283,7 +317,10 @@ impl DataTools {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(can_switch, egui::Button::new("Open contacts…")).clicked()
                         && let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).pick_file() {
-                            match ContactBook::open(path) { Ok(book) => { self.contacts = Some(book); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Contacts opened.".into(); }, Err(error) => self.contact_status = error }
+                            match ContactBook::open(path) {
+                                Ok(book) => self.switch_book(book, "Contacts opened."),
+                                Err(error) => self.contact_status = error,
+                            }
                         }
                     if ui.add_enabled(can_switch, egui::Button::new("New contacts file…")).clicked()
                         && let Some(path) = rfd::FileDialog::new().add_filter("Contacts", &["json"]).set_file_name("contacts.json").save_file() {
@@ -291,7 +328,7 @@ impl DataTools {
                                 self.contact_status = "Choose a new filename, or use Open contacts to edit an existing book.".into();
                                 return;
                             }
-                            self.contacts = Some(ContactBook::new(path)); self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Choose a contact and save the new file.".into();
+                            self.switch_book(ContactBook::new(path), "Choose a contact and save the new file.");
                         }
                 });
                 if let Some(book) = &mut self.contacts {
@@ -345,7 +382,7 @@ impl DataTools {
                     if book.dirty && ui.button("Discard unsaved contact changes").clicked() {
                         let result = if book.snapshot.is_some() { ContactBook::open(book.path.clone()) } else { Ok(ContactBook::new(book.path.clone())) };
                         match result {
-                            Ok(restored) => { *book = restored; self.selected_contact = None; self.edit_name.clear(); self.edit_address.clear(); self.edit_generation = self.edit_generation.wrapping_add(1); self.draft_dirty = false; self.contact_status = "Unsaved contact changes discarded.".into(); }
+                            Ok(restored) => self.switch_book(restored, "Unsaved contact changes discarded."),
                             Err(error) => self.contact_status = error,
                         }
                     }
@@ -361,6 +398,42 @@ impl DataTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headings_toggle_preserves_full_or_explicit_batch_and_clamps_the_selection() {
+        let mut tools = DataTools::default();
+        tools.load_table(CsvTable::parse(b"one\ntwo\nthree", b',').unwrap());
+        assert_eq!(tools.csv_batch_end, 2);
+        tools.csv_has_headings = false;
+        tools.headings_changed();
+        assert_eq!(tools.csv_status, "Loaded 3 rows.");
+        assert_eq!(tools.csv_batch_end, 3);
+        tools.csv_row = 2;
+        tools.csv_batch_start = 2;
+        tools.csv_has_headings = true;
+        tools.headings_changed();
+        assert_eq!(tools.csv_row, 1);
+        assert_eq!((tools.csv_batch_start, tools.csv_batch_end), (2, 2));
+        tools.csv_has_headings = false;
+        tools.headings_changed();
+        assert_eq!((tools.csv_batch_start, tools.csv_batch_end), (2, 2));
+    }
+
+    #[test]
+    fn headings_toggle_handles_header_only_files_and_batch_limit() {
+        let mut tools = DataTools::default();
+        tools.load_table(CsvTable::parse(b"heading", b',').unwrap());
+        assert_eq!(tools.csv_status, "Loaded 0 rows.");
+        tools.csv_has_headings = false;
+        tools.headings_changed();
+        assert_eq!((tools.csv_batch_start, tools.csv_batch_end), (1, 1));
+        tools.csv_has_headings = true;
+        let input = "a\n".repeat(MAX_BATCH_ROWS + 1);
+        tools.load_table(CsvTable::parse(input.as_bytes(), b',').unwrap());
+        tools.csv_has_headings = false;
+        tools.headings_changed();
+        assert_eq!(tools.csv_batch_end, MAX_BATCH_ROWS);
+    }
+
     #[test]
     fn contacts_do_not_inherit_undo_history_after_removal() {
         use egui::{Context, Event, Key, Modifiers, RawInput};
@@ -410,6 +483,7 @@ mod tests {
     }
     #[test] fn csv_supports_missing_cells_and_explicit_delimiters() {
         let csv = CsvTable::parse(b"one;two\nleft;right\nlast", b';').unwrap();
+        assert!(csv.row_text(usize::MAX, true, &[true, true]).is_err());
         assert_eq!(csv.row_count(true), 2); assert_eq!(csv.row_text(1, true, &[true, true]).unwrap(), "last");
         assert!(csv.row_text(0, true, &[false, false]).is_err());
     }

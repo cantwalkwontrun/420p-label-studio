@@ -5,6 +5,7 @@
 //! printer DPI or cut-tape dimensions are made here. Dragging is provisional:
 //! only the final position is returned, and the caller must render a fresh SDK
 //! preview before permitting printing.
+use crate::guides::Axis;
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Stroke, StrokeKind, Vec2};
 use serde_json::Value;
 
@@ -125,26 +126,9 @@ pub(crate) fn topmost_at(objects: &[Object], surface: Surface, point: Pos2) -> O
     objects.iter().rev().find(|o| surface.object_rect(o).intersect(surface.rect).contains(point))
 }
 
-/// Snap an object's edges/centre to other edges/centres, or to the canvas.
-/// The threshold is specified in screen pixels so zoom doesn't make snapping
-/// too sensitive. The nearest alignment wins deterministically.
-fn snap_axis(position: f64, extent: f64, limit: f64, others: impl Iterator<Item=(f64, f64)>, threshold: f64) -> (f64, Option<f64>) {
-    let maximum = (limit - extent).max(0.0);
-    let position = position.clamp(0.0, maximum);
-    let offsets = [0.0, extent / 2.0, extent];
-    let mut target = vec![0.0, limit / 2.0, limit];
-    for (start, size) in others { target.extend([start, start + size / 2.0, start + size]); }
-    let mut best: Option<(f64, f64, f64)> = None;
-    for anchor in target {
-        if !anchor.is_finite() { continue; }
-        for offset in offsets {
-            let candidate = anchor - offset;
-            if candidate < 0.0 || candidate > maximum { continue; }
-            let distance = (candidate - position).abs();
-            if distance <= threshold && best.as_ref().is_none_or(|old| distance < old.0) { best = Some((distance, candidate, anchor)); }
-        }
-    }
-    match best { Some((_, candidate, anchor)) => (candidate, Some(anchor)), None => (position, None) }
+fn anchors(limit: f64, others: impl Iterator<Item = (f64, f64)>) -> impl Iterator<Item = f64> {
+    [0.0, limit / 2.0, limit].into_iter()
+        .chain(others.flat_map(|(start, size)| [start, start + size / 2.0, start + size]))
 }
 
 pub struct Scene<'a> {
@@ -167,7 +151,11 @@ impl CanvasInteraction {
         let Scene { surface, objects, selected, locked, guides, image } = scene;
         let mut action = CanvasAction::default();
         if !surface.valid() { self.cancel(); return action; }
-        if locked { self.cancel(); }
+        let released = response.drag_stopped_by(egui::PointerButton::Primary);
+        // A lost capture (e.g. switching windows) may never send the release.
+        if locked || (self.drag.is_some() && !released && !response.dragged_by(egui::PointerButton::Primary)) {
+            self.cancel();
+        }
         if self.drag.as_ref().is_some_and(|drag| drag.surface.rect != surface.rect || drag.surface.width_mm != surface.width_mm || drag.surface.height_mm != surface.height_mm) { self.cancel(); }
         if response.drag_started_by(egui::PointerButton::Primary) && !locked
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
@@ -182,12 +170,19 @@ impl CanvasInteraction {
                 let (dx, dy) = surface.delta_mm(pointer - drag.pointer_origin);
                 let tol_x = surface.width_mm * 5.0 / f64::from(surface.rect.width());
                 let tol_y = surface.height_mm * 5.0 / f64::from(surface.rect.height());
-                let (x, gx) = if guides.snapping_enabled() { snap_axis(drag.object.x + dx, drag.object.width, surface.width_mm, objects.iter().filter(|o| o.name != drag.object.name).map(|o| (o.x, o.width)), tol_x) } else { ((drag.object.x + dx).clamp(0.0, (surface.width_mm - drag.object.width).max(0.0)), None) };
-                let (y, gy) = if guides.snapping_enabled() { snap_axis(drag.object.y + dy, drag.object.height, surface.height_mm, objects.iter().filter(|o| o.name != drag.object.name).map(|o| (o.y, o.height)), tol_y) } else { ((drag.object.y + dy).clamp(0.0, (surface.height_mm - drag.object.height).max(0.0)), None) };
-                let (final_x, final_y) = guides.snap_position((x, y), (drag.object.width, drag.object.height), (surface.width_mm, surface.height_mm), (tol_x, tol_y));
-                drag.current = (final_x, final_y);
-                drag.guide_x = if (final_x - x).abs() < 1e-8 { gx } else { None };
-                drag.guide_y = if (final_y - y).abs() < 1e-8 { gy } else { None };
+                let moving = &drag.object;
+                let others = || objects.iter().filter(|o| o.name != moving.name);
+                let (x, gx) = guides.snap_axis(
+                    Axis::X, moving.x + dx, moving.width, surface.width_mm, tol_x,
+                    anchors(surface.width_mm, others().map(|o| (o.x, o.width))),
+                );
+                let (y, gy) = guides.snap_axis(
+                    Axis::Y, moving.y + dy, moving.height, surface.height_mm, tol_y,
+                    anchors(surface.height_mm, others().map(|o| (o.y, o.height))),
+                );
+                drag.current = (x, y);
+                drag.guide_x = gx;
+                drag.guide_y = gy;
             }
         if let (Some(drag), Some((rect, texture, paper))) = (&self.drag, image) {
             paint_move(ui, surface, rect, texture, paper, &MoveVisual { object: drag.object.clone(), x: drag.current.0, y: drag.current.1 }, objects);
@@ -220,7 +215,7 @@ impl CanvasInteraction {
             if let Some(x) = drag.guide_x { let x = surface.x(x); painter.line_segment([egui::pos2(x, surface.rect.top()), egui::pos2(x, surface.rect.bottom())], stroke); }
             if let Some(y) = drag.guide_y { let y = surface.y(y); painter.line_segment([egui::pos2(surface.rect.left(), y), egui::pos2(surface.rect.right(), y)], stroke); }
         }
-        if response.drag_stopped_by(egui::PointerButton::Primary)
+        if released
             && let Some(drag) = self.drag.take()
                 && ((drag.current.0 - drag.object.x).abs() > 1e-5 || (drag.current.1 - drag.object.y).abs() > 1e-5) { action.move_to = Some((drag.object.name, drag.current.0, drag.current.1)); }
         action
@@ -252,10 +247,33 @@ mod tests {
         assert_eq!(collision_at(&objects, &objects[1], 3.0, 0.0, |_, _, _, _| true), None);
     }
     #[test] fn snapping_prefers_nearest_and_clamps_to_canvas() {
-        let (x, guide) = snap_axis(10.15, 4.0, 40.0, std::iter::once((14.0, 4.0)), 0.3);
+        let guides = crate::guides::Guides::default();
+        let snap = |x| guides.snap_axis(Axis::X, x, 4.0, 40.0, 0.3, anchors(40.0, std::iter::once((14.0, 4.0))));
+        let (x, guide) = snap(10.15);
         assert!((x - 10.0).abs() < 1e-8); assert_eq!(guide, Some(14.0));
-        assert_eq!(snap_axis(-5.0, 4.0, 40.0, std::iter::empty(), 0.1).0, 0.0);
-        assert_eq!(snap_axis(100.0, 4.0, 40.0, std::iter::empty(), 0.1).0, 36.0);
+        assert_eq!(snap(-5.0).0, 0.0);
+        assert_eq!(snap(100.0).0, 36.0);
+    }
+
+    #[test]
+    fn lost_capture_cancels_drag_without_committing() {
+        let ctx = egui::Context::default();
+        let mut interaction = CanvasInteraction::default();
+        let objects = [object("one", 1.0, 1.0, 0)];
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(400.0, 100.0), egui::Sense::click_and_drag());
+            let surface = Surface { rect, width_mm: 40.0, height_mm: 10.0 };
+            interaction.drag = Some(Drag {
+                object: objects[0].clone(), surface, pointer_origin: rect.min,
+                current: (3.0, 1.0), guide_x: None, guide_y: None,
+            });
+            let action = interaction.show(ui, &response, Scene {
+                surface, objects: &objects, selected: &[], locked: false,
+                guides: &crate::guides::Guides::default(), image: None,
+            });
+            assert_eq!(action, CanvasAction::default());
+            assert!(!interaction.is_dragging());
+        });
     }
     #[test] fn snapshot_requires_finite_geometry_and_unique_names_and_layers() {
         let input = json!([{"Name":"b","Xmm":4,"Ymm":0,"WidthMm":4,"HeightMm":2,"Layer":1}, {"Name":"a","Xmm":0,"Ymm":0,"WidthMm":4,"HeightMm":2,"Layer":0}]);

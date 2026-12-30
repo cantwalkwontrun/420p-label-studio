@@ -115,22 +115,24 @@ fn parse_release(repository: &str, status: u16, body: &[u8], current: &str) -> R
     if !url.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(&prefix)) || url.get(prefix.len()..) != Some(tag) {
         return Err("The release page does not belong to the configured repository and tag.".into());
     }
-    let notes = value["body"].as_str().unwrap_or("");
-    let mut trimmed: String = notes.chars().take(MAX_NOTES_CHARS).collect();
-    if notes.chars().count() > MAX_NOTES_CHARS { trimmed.push_str("\n… Open the release page for the remaining notes."); }
+    let mut notes = value["body"].as_str().unwrap_or("").chars();
+    let mut trimmed: String = notes.by_ref().take(MAX_NOTES_CHARS).collect();
+    if notes.next().is_some() { trimmed.push_str("\n… Open the release page for the remaining notes."); }
     Ok(Release { version: version.to_owned(), notes: trimmed, url: url.to_owned(), newer: latest > current,
         package: crate::update_package::package(repository, version, tag, &value) })
 }
 
 fn version_parts(version: &str) -> Option<[u32; 4]> {
-    let parts: Vec<_> = version.split('.').collect();
-    if !(3..=4).contains(&parts.len()) { return None; }
-    let mut result = [0; 4];
-    for (index, part) in parts.into_iter().enumerate() {
+    fn component(part: &str) -> Option<u32> {
         if part.is_empty() || (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        result[index] = part.parse().ok()?;
+        part.parse().ok()
     }
-    Some(result)
+    let mut parts = version.split('.');
+    let major = component(parts.next()?)?;
+    let minor = component(parts.next()?)?;
+    let patch = component(parts.next()?)?;
+    let revision = component(parts.next().unwrap_or("0"))?;
+    parts.next().is_none().then_some([major, minor, patch, revision])
 }
 
 #[cfg(test)]
@@ -187,6 +189,13 @@ mod tests {
         value["prerelease"] = serde_json::json!(true);
         assert!(parse_release("example/repo", 200, &serde_json::to_vec(&value).unwrap(), "0.1.0").is_err());
     }
+    #[test] fn version_components_are_bounded() {
+        assert_eq!(version_parts("1.2.3"), Some([1, 2, 3, 0]));
+        assert_eq!(version_parts("1.2.3.4"), Some([1, 2, 3, 4]));
+        for tag in ["1.2", "1.2.3.", "1.2.3.4.", "1.2.3.4.5", "1.2.3.4294967296"] {
+            assert_eq!(version_parts(tag), None, "{tag}");
+        }
+    }
     #[test] fn preferences_and_notes_are_bounded() {
         let path = std::env::temp_dir().join(format!("dymo-update-preferences-{}.json", std::process::id()));
         fs::write(&path, serde_json::to_vec(&serde_json::json!({"version":1,"repository":"example/repo"})).unwrap()).unwrap();
@@ -194,6 +203,10 @@ mod tests {
         fs::write(&path, vec![b' '; MAX_PREFERENCES_BYTES as usize + 1]).unwrap();
         assert!(read_repository(&path).is_err()); fs::remove_file(&path).unwrap();
         let mut value: serde_json::Value = serde_json::from_slice(&response("v1.0.0", "https://github.com/example/repo/releases/tag/v1.0.0")).unwrap();
+        let exact = "é".repeat(MAX_NOTES_CHARS);
+        value["body"] = serde_json::json!(exact);
+        let release = parse_release("example/repo", 200, &serde_json::to_vec(&value).unwrap(), "0.1.0").unwrap();
+        assert_eq!(release.notes, exact);
         value["body"] = serde_json::json!("é".repeat(MAX_NOTES_CHARS + 1));
         let release = parse_release("example/repo", 200, &serde_json::to_vec(&value).unwrap(), "0.1.0").unwrap();
         assert!(release.notes.ends_with("remaining notes.")); assert!(release.notes.len() < 2 * MAX_NOTES_CHARS + 100);

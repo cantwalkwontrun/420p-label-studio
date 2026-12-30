@@ -1,5 +1,5 @@
 //! Native DYMO documents stay embedded locally; conversion never writes the source.
-use std::{io::Write, path::{Path, PathBuf}, os::windows::process::CommandExt, process::{Command, Stdio}};
+use std::path::{Path, PathBuf};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
@@ -26,17 +26,21 @@ impl NativeLabel {
 // legacy projects which only stored the original bytes. Ignore data-table names.
 fn object_names(bytes: &[u8]) -> Result<Vec<String>, String> {
     use xml::reader::{ParserConfig, XmlEvent};
-    let reader = ParserConfig::new().max_entity_expansion_depth(0).create_reader(bytes);
+    let reader = ParserConfig::new()
+        .max_entity_expansion_depth(0)
+        .allow_multiple_root_elements(false)
+        .create_reader(bytes);
     let mut names = Vec::new();
     let mut depth = 0usize;
     let mut objects_depth = None;
+    let mut objects_complete = false;
     let mut current_name = None::<String>;
     for event in reader {
         match event.map_err(|error| format!("Invalid embedded label XML: {error}"))? {
             XmlEvent::StartElement { name, .. } => {
                 depth += 1;
                 if depth > 128 { return Err("The embedded label is nested too deeply.".into()); }
-                if objects_depth.is_none() && name.local_name == "LabelObjects" {
+                if !objects_complete && objects_depth.is_none() && name.local_name == "LabelObjects" {
                     objects_depth = Some(depth);
                 } else if objects_depth.is_some_and(|list| depth == list + 2) && name.local_name == "Name" {
                     current_name = Some(String::new());
@@ -54,7 +58,11 @@ fn object_names(bytes: &[u8]) -> Result<Vec<String>, String> {
                         if names.len() >= 64 { return Err("A label can contain at most 64 objects.".into()); }
                         names.push(name);
                     }
-                if objects_depth == Some(depth) { break; }
+                // Keep the first list's names, but validate the rest of the document too.
+                if objects_depth == Some(depth) {
+                    objects_depth = None;
+                    objects_complete = true;
+                }
                 depth -= 1;
             }
             _ => {}
@@ -66,20 +74,14 @@ fn object_names(bytes: &[u8]) -> Result<Vec<String>, String> {
 pub fn read(path: &Path) -> Result<NativeLabel, String> {
     #[cfg(test)]
     if let Ok(bridge) = std::env::var("DYMO_TEST_BRIDGE") { return read_with_bridge(path, bridge.into()); }
-    let bridge = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("Application folder missing.")?.join("sdk/DymoBridge.exe");
-    read_with_bridge(path, bridge)
+    read_with_bridge(path, crate::sdk::installed_bridge()?)
 }
 pub(crate) fn read_with_bridge(path: &Path, bridge: PathBuf) -> Result<NativeLabel, String> {
     let bytes = crate::project_io::read_bounded(path, crate::project_io::NATIVE_LIMIT).map_err(|e| format!("Cannot open DYMO label: {e}"))?;
     if bytes.is_empty() { return Err("The DYMO label is empty.".into()); }
     let xml = base64::engine::general_purpose::STANDARD.encode(bytes);
     let body = serde_json::json!({"action":"import-label","templateBase64":xml,"includeDesign":cfg!(test)}).to_string();
-    let mut child = Command::new(bridge).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let mut input = child.stdin.take().ok_or("SDK input unavailable.")?;
-    let writer = std::thread::spawn(move || input.write_all(body.as_bytes()));
-    let output = crate::sdk::wait_child(child, std::time::Duration::from_secs(30));
-    let sent = writer.join().map_err(|_| "DYMO input writer stopped.")?;
-    let output = output?; sent.map_err(|e| e.to_string())?;
+    let output = crate::sdk::send_request(crate::sdk::start_bridge(bridge)?, body.into_bytes(), std::time::Duration::from_secs(30))?;
     if !output.status.success() {
         let message = serde_json::from_slice::<serde_json::Value>(&output.stderr).ok().and_then(|v| v["error"].as_str().map(str::to_owned)).unwrap_or_else(|| "The DYMO SDK could not open this label.".into());
         return Err(message);
@@ -92,6 +94,19 @@ pub(crate) fn read_with_bridge(path: &Path, bridge: PathBuf) -> Result<NativeLab
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_xml_must_be_complete_after_the_object_list() {
+        let prefix = "<DesktopLabel><LabelObjects><Text><Name>First</Name></Text></LabelObjects>";
+        for suffix in ["", "</Wrong>", "</DesktopLabel><Extra/>"] {
+            let mut input = fixture();
+            input["xml"] = base64::engine::general_purpose::STANDARD
+                .encode(format!("{prefix}{suffix}"))
+                .into();
+            assert!(NativeLabel::from_value(&input).is_err(), "suffix {suffix:?}");
+        }
+        let xml = format!("{prefix}<Data><Name>Column</Name></Data><LabelObjects><Text><Name>Other</Name></Text></LabelObjects></DesktopLabel>");
+        assert_eq!(object_names(xml.as_bytes()).unwrap(), ["First"]);
+    }
     fn fixture() -> serde_json::Value { serde_json::json!({"xml":base64::engine::general_purpose::STANDARD.encode(b"<DesktopLabel/>"),"width":9,"text":"Synthetic label","font":"Arial","bold":true,"italic":false,"underline":true,"align":"Left"}) }
     #[test] fn native_project_embeds_original_bytes_and_preserves_formatting() {
         let native = NativeLabel::from_value(&fixture()).unwrap(); let reopened = NativeLabel::from_value(&native.value()).unwrap();

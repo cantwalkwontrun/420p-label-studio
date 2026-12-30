@@ -376,7 +376,7 @@ impl Features {
             }
             FeatureKind::Qr => { ui.label("QR content"); changed |= ui.add(egui::TextEdit::multiline(&mut obj.value).id(editor)).changed(); ui.label(RichText::new("A small tape may produce an unreadable QR code; check with a scanner.").small()); }
             FeatureKind::Date => {
-                let current = match date_format(&obj.variant) { Some("Time") => "Time", Some("DateAndTime") => "Date and time", _ => "Date" };
+                let current = match date_format(&obj.variant) { Some("Time") => "Time", Some("DateAndTime") => "Date and time", Some("Date") => "Date", _ => "Unsupported" };
                 egui::ComboBox::from_id_salt("date-format").selected_text(current).show_ui(ui, |ui| {
                     for (value, display) in [("Date", "Date"), ("Time", "Time"), ("DateAndTime", "Date and time")] {
                         changed |= ui.selectable_value(&mut obj.variant, value.to_owned(), display).changed();

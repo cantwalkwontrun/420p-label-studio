@@ -7,6 +7,8 @@ const MAX_GUIDES_PER_AXIS: usize = 64;
 const MAX_X_MM: f64 = 2000.0;
 const MAX_Y_MM: f64 = 100.0;
 
+pub enum Axis { X, Y }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guides {
     visible: bool,
@@ -71,15 +73,42 @@ impl Guides {
         }
     }
 
-    /// Snap a movable object's left/centre/right and top/middle/bottom anchors
-    /// to a guide. The caller converts its fixed pixel tolerance to millimetres
-    /// independently for each axis, giving stable behaviour at every zoom.
-    /// Coordinates must already be clamped to the current printable bounds.
-    pub fn snap_position(&self, (x, y): (f64, f64), (width, height): (f64, f64),
-        (canvas_width, canvas_height): (f64, f64), (tolerance_x, tolerance_y): (f64, f64)) -> (f64, f64) {
-        if !self.snap { return (x, y); }
-        (snap_axis(x, width, canvas_width, tolerance_x, &self.vertical_mm),
-         snap_axis(y, height, canvas_height, tolerance_y, &self.horizontal_mm))
+    /// Compare all candidates to the original pointer position, so a snap to
+    /// an object cannot pull the label a second time towards a user guide.
+    /// The optional highlight identifies an automatic (canvas/object) guide.
+    pub fn snap_axis(
+        &self,
+        axis: Axis,
+        position: f64,
+        extent: f64,
+        canvas: f64,
+        tolerance: f64,
+        automatic: impl Iterator<Item = f64>,
+    ) -> (f64, Option<f64>) {
+        let maximum = (canvas - extent).max(0.0);
+        let position = position.clamp(0.0, maximum);
+        if !self.snap || extent > canvas || tolerance <= 0.0 {
+            return (position, None);
+        }
+        let guides = match axis {
+            Axis::X => &self.vertical_mm,
+            Axis::Y => &self.horizontal_mm,
+        };
+        let targets = automatic.map(|anchor| (anchor, true))
+            .chain(guides.iter().map(|&guide| (guide, false)));
+        let mut best = None;
+        for (anchor, highlight) in targets {
+            if !(0.0..=canvas).contains(&anchor) { continue; }
+            for offset in [0.0, extent / 2.0, extent] {
+                let candidate = anchor - offset;
+                if !(0.0..=maximum).contains(&candidate) { continue; }
+                let distance = (candidate - position).abs();
+                if distance <= tolerance && best.is_none_or(|(previous, _, _)| distance < previous) {
+                    best = Some((distance, candidate, (highlight && self.visible).then_some(anchor)));
+                }
+            }
+        }
+        best.map_or((position, None), |(_, candidate, guide)| (candidate, guide))
     }
 
     /// Draw management controls. Existing guide positions are never silently
@@ -128,23 +157,6 @@ fn valid_canvas(rect: Rect, width_mm: f64, height_mm: f64) -> bool {
     rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 &&
         width_mm.is_finite() && width_mm > 0.0 && height_mm.is_finite() && height_mm > 0.0
 }
-
-fn snap_axis(position: f64, extent: f64, canvas: f64, tolerance: f64, guides: &[f64]) -> f64 {
-    if !position.is_finite() || !extent.is_finite() || !canvas.is_finite() || !tolerance.is_finite() ||
-        extent <= 0.0 || extent > canvas || tolerance <= 0.0 || position < 0.0 || position + extent > canvas + 0.000_001 { return position; }
-    let mut nearest: Option<(f64, f64)> = None;
-    for &guide in guides {
-        if !guide.is_finite() || !(0.0..=canvas).contains(&guide) { continue; }
-        for offset in [0.0, extent / 2.0, extent] {
-            let candidate = guide - offset;
-            if candidate < 0.0 || candidate + extent > canvas + 0.000_001 { continue; }
-            let distance = (candidate - position).abs();
-            if distance <= tolerance && nearest.is_none_or(|(best, _)| distance < best) { nearest = Some((distance, candidate)); }
-        }
-    }
-    nearest.map_or(position, |(_, candidate)| candidate.clamp(0.0, (canvas - extent).max(0.0)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,23 +176,37 @@ mod tests {
     #[test]
     fn snap_uses_nearest_edge_or_centre_and_respects_bounds() {
         let guides = Guides { vertical_mm: vec![20.0, 30.0], horizontal_mm: vec![5.0], ..Default::default() };
-        assert_eq!(guides.snap_position((15.2, 2.9), (10.0, 4.0), (50.0, 9.0), (0.5, 0.2)), (15.0, 3.0));
-        assert_eq!(guides.snap_position((29.8, 2.1), (10.0, 4.0), (50.0, 9.0), (0.3, 0.05)), (30.0, 2.1));
-        assert_eq!(guides.snap_position((0.0, 0.0), (10.0, 4.0), (15.0, 9.0), (1.0, 1.0)), (0.0, 1.0));
+        let x = |position| guides.snap_axis(Axis::X, position, 10.0, 50.0, 0.5, std::iter::empty()).0;
+        let y = |position| guides.snap_axis(Axis::Y, position, 4.0, 9.0, 0.2, std::iter::empty()).0;
+        assert_eq!((x(15.2), y(2.9)), (15.0, 3.0));
+        assert_eq!((x(29.8), y(2.1)), (30.0, 2.1));
+        assert_eq!(guides.snap_axis(Axis::Y, 0.0, 4.0, 9.0, 1.0, std::iter::empty()).0, 1.0);
     }
+
     #[test]
-    fn snap_can_be_disabled_and_does_not_move_oversize_objects() {
+    fn snap_can_be_disabled_and_oversize_objects_are_clamped_to_origin() {
         let mut guides = Guides { vertical_mm: vec![5.0], ..Default::default() };
         guides.set_snapping(false);
-        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
+        assert_eq!(guides.snap_axis(Axis::X, 4.8, 2.0, 10.0, 1.0, [5.0].into_iter()), (4.8, None));
         guides.set_snapping(true);
-        assert_eq!(guides.snap_position((4.8, 0.0), (20.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
+        assert_eq!(guides.snap_axis(Axis::X, 0.0, 20.0, 10.0, 1.0, std::iter::empty()), (0.0, None));
     }
+
     #[test]
-    fn invisible_guides_still_snap_and_empty_list_is_noop() {
+    fn invisible_guides_still_snap_but_never_highlight() {
         let mut guides = Guides::default();
-        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (4.8, 0.0));
-        guides.vertical_mm.push(5.0); guides.set_visible(false);
-        assert_eq!(guides.snap_position((4.8, 0.0), (2.0, 2.0), (10.0, 10.0), (1.0, 1.0)), (5.0, 0.0));
+        assert_eq!(guides.snap_axis(Axis::X, 4.8, 2.0, 10.0, 1.0, std::iter::empty()), (4.8, None));
+        guides.vertical_mm.push(5.0);
+        guides.set_visible(false);
+        assert_eq!(guides.snap_axis(Axis::X, 4.8, 2.0, 10.0, 1.0, std::iter::empty()), (5.0, None));
+        assert_eq!(guides.snap_axis(Axis::Y, 4.8, 2.0, 10.0, 1.0, [5.0].into_iter()), (5.0, None));
+    }
+
+    #[test]
+    fn user_and_automatic_guides_share_one_snap_tolerance() {
+        let guides = Guides { vertical_mm: vec![10.4], ..Default::default() };
+        let snap = |x| guides.snap_axis(Axis::X, x, 4.0, 40.0, 0.5, [10.0].into_iter());
+        assert_eq!(snap(9.6), (10.0, Some(10.0)));
+        assert_eq!(snap(10.3), (10.4, None));
     }
 }

@@ -49,7 +49,7 @@ try
     if (request.Action == "import-label") { Console.WriteLine(JsonSerializer.Serialize(NativeLabelImport.Read(request.TemplateBase64, request.IncludeDesign))); return; }
     if (request.Action == "printers")
     {
-        var printers = DymoPrinter.Instance.GetPrinters().Where(p => p.Name == "DYMO LabelManager 420P").Select(p => new { p.Name, p.IsConnected }).ToArray();
+        var printers = DymoPrinter.Instance.GetPrinters().Where(p => p.Name == DeviceStatus.PrinterName).Select(p => new { p.Name, p.IsConnected }).ToArray();
         Console.WriteLine(JsonSerializer.Serialize(new { ok = true, printers, usbPresent = DevicePresence.Is420pPresent() }));
         return;
     }
@@ -171,23 +171,6 @@ try
     }
     var label = DymoLabel.LabelSharedInstance;
     label.LoadLabelFromXML(doc.ToString(SaveOptions.DisableFormatting));
-    // Render an empty copy of the same tape to establish its background.
-    // The actual label may have ink in any corner or cover the whole tape.
-    var blankDocument = new XDocument(doc);
-    foreach (var container in blankDocument.Descendants("LabelObjects")) container.RemoveNodes();
-    var blankLabel = (label as DymoLabel ?? throw new InvalidOperationException("Cannot verify the tape background.")).GetNewLabelInstance();
-    if (ReferenceEquals(label, blankLabel)) throw new InvalidOperationException("Cannot verify the tape background independently.");
-    blankLabel.LoadLabelFromXML(blankDocument.ToString(SaveOptions.DisableFormatting));
-    using var blankRaster = SkiaSharp.SKBitmap.Decode(blankLabel.GetPreviewLabel())
-        ?? throw new InvalidOperationException("Cannot render the tape background.");
-    if (blankRaster.Width == 0 || blankRaster.Height == 0) throw new InvalidOperationException("The tape background is empty.");
-    var paper = blankRaster.GetPixel(0, 0);
-    // Transparent stock is drawn as a checkerboard. Learn its whole palette
-    // from the empty label, never from corners of the user's artwork.
-    var background = new HashSet<SkiaSharp.SKColor> { paper };
-    for (int y = 0; y < blankRaster.Height; ++y)
-        for (int x = 0; x < blankRaster.Width; ++x)
-            background.Add(blankRaster.GetPixel(x, y));
     var objects = label.GetLabelObjects().ToList();
     string? emptyPrimaryText = null;
     if (request.Text != null)
@@ -252,7 +235,33 @@ try
     var geometryField = typeof(DymoLabel).GetField("_instanceLabel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
     string? printIssue = null;
     var counterMarks = new Dictionary<string, string>();
-    using var raster = SkiaSharp.SKBitmap.Decode(label.GetPreviewLabel())
+    static (SkiaSharp.SKColor, HashSet<SkiaSharp.SKColor>) ReadTapeBackground(IDymoLabel label, XDocument doc)
+    {
+        // Render an empty copy of the same tape to establish its background.
+        // The actual label may have ink in any corner or cover the whole tape.
+        var blankDocument = new XDocument(doc);
+        foreach (var container in blankDocument.Descendants("LabelObjects")) container.RemoveNodes();
+        var blankLabel = (label as DymoLabel ?? throw new InvalidOperationException("Cannot verify the tape background.")).GetNewLabelInstance();
+        if (ReferenceEquals(label, blankLabel)) throw new InvalidOperationException("Cannot verify the tape background independently.");
+        blankLabel.LoadLabelFromXML(blankDocument.ToString(SaveOptions.DisableFormatting));
+        using var blankRaster = SkiaSharp.SKBitmap.Decode(blankLabel.GetPreviewLabel())
+            ?? throw new InvalidOperationException("Cannot render the tape background.");
+        if (blankRaster.Width == 0 || blankRaster.Height == 0) throw new InvalidOperationException("The tape background is empty.");
+        var paper = blankRaster.GetPixel(0, 0);
+        // Transparent stock is drawn as a checkerboard. Learn its whole palette
+        // from the empty label, never from corners of the user's artwork.
+        var background = new HashSet<SkiaSharp.SKColor> { paper };
+        for (int y = 0; y < blankRaster.Height; ++y)
+            for (int x = 0; x < blankRaster.Width; ++x)
+                background.Add(blankRaster.GetPixel(x, y));
+        return (paper, background);
+    }
+
+    var (paper, background) = ReadTapeBackground(label, doc);
+    // Ink checks, preview and export must use the same printer-resolution render.
+    if (label.GetPreviewLabel() is not { Length: > 0 } standardPreview)
+        throw new InvalidOperationException("The print image is unavailable.");
+    using var raster = SkiaSharp.SKBitmap.Decode(standardPreview)
         ?? throw new InvalidOperationException("The print image is unavailable.");
     // The SDK represents unprinted pixels in imported artwork as white on
     // black-ink tape. On WHITE/BLACK tape those pixels can be real ink.
@@ -269,7 +278,7 @@ try
     }
     var hasInk = HasInk();
     IReadOnlyList<LayoutResolved>? allLayouts = null;
-    try { allLayouts = InteractiveLayout.Snapshot(label); }
+    try { allLayouts = InteractiveLayout.RenderedGeometry(label); }
     catch (Exception) when (!request.NativeTemplate && request.Layout is null) { /* optional for plain editor templates */ }
     if (request.NativeTemplate && allLayouts != null)
     {
@@ -294,7 +303,6 @@ try
         throw new InvalidOperationException(printIssue);
     if (request.Action == "export")
     {
-        if (label.GetPreviewLabel() is not { Length: > 0 } expectedPreview) throw new InvalidOperationException("The label cannot be rendered for export.");
         // Save alone can retain the original XML and omit model edits. Clone
         // the resolved model first, and require the exact printer-resolution
         // bitmap before saving. Fail closed if SDK internals change.
@@ -312,7 +320,7 @@ try
             exportXml = resolved.ToString(SaveOptions.DisableFormatting);
         }
         exportLabel.LoadLabelFromXML(exportXml);
-        if (!exportLabel.GetPreviewLabel().AsSpan().SequenceEqual(expectedPreview))
+        if (!exportLabel.GetPreviewLabel().AsSpan().SequenceEqual(standardPreview))
             throw new InvalidOperationException("The exported label would differ from the verified preview.");
         // Save uses the SDK's public API. Never accept a caller-supplied file
         // path; return the frozen label bytes for the Rust client to save.
@@ -367,7 +375,7 @@ try
             var restored = sourceLabel.GetNewLabelInstance();
             if (ReferenceEquals(label, restored) || ReferenceEquals(exportLabel, restored)) throw new InvalidOperationException("The SDK could not verify the exported label independently.");
             restored.LoadLabelFromFilePath(path);
-            if (!restored.GetPreviewLabel().AsSpan().SequenceEqual(expectedPreview) ||
+            if (!restored.GetPreviewLabel().AsSpan().SequenceEqual(standardPreview) ||
                 serializer.Invoke(restored, null) is not string restoredXml ||
                 !XNode.DeepEquals(XDocument.Parse(resolvedXml), XDocument.Parse(restoredXml)))
                 throw new InvalidOperationException("The exported label did not preserve the verified content and layout.");
@@ -382,7 +390,6 @@ try
     }
     if (request.Action == "preview")
     {
-        label.GetPreviewLabel();
         // DYMO does not expose the resolved, auto-sized label dimensions on its public SDK
         // interface. Treat this private model as optional and fail closed if it changes.
         double? lengthMm = null, canvasWidthMm = null, printableLengthMm = null, printableWidthMm = null, printableXmm = null, printableYmm = null;
@@ -412,7 +419,6 @@ try
         catch (Exception) { /* The preview remains usable if SDK internals change. */ }
         if (allLayouts is not null && originalNativeLayout is not null)
             allLayouts = allLayouts.Select(row => row with { NativeBounds = originalNativeLayout.GetValueOrDefault(row.Name) }).ToArray();
-        var standardPreview = label.Preview;
         var designPreview = request.IncludeDesign ? HighResolutionPreview.TryRender(label, standardPreview) : null;
         if (designPreview is not null && ((long)standardPreview.Length + designPreview.Length) * 4 / 3 > 30_000_000) designPreview = null;
         Console.WriteLine(JsonSerializer.Serialize(new { ok = true, preview = Convert.ToBase64String(standardPreview), designPreview = designPreview is null ? null : Convert.ToBase64String(designPreview), paper = new int[] { paper.Red, paper.Green, paper.Blue, paper.Alpha }, lengthMm, canvasWidthMm, printableLengthMm, printableWidthMm, printableXmm, printableYmm, hasInk, counterMarks, printIssue, objects = objects.Select(o => o.Type.ToString()).ToArray(), objectLayouts, allLayouts, manualAdjustedObjects, emptyPrimaryText }));
@@ -421,7 +427,7 @@ try
     if (request.Copies is < 1 or > 100) throw new InvalidOperationException("Copies must be between 1 and 100");
     if (!hasInk) throw new InvalidOperationException("The preview contains no printable ink.");
     if (!DevicePresence.Is420pPresent()) throw new InvalidOperationException("The 420P USB device is not connected");
-    var printer = DymoPrinter.Instance.GetPrinters().FirstOrDefault(p => p.Name == "DYMO LabelManager 420P" && p.IsConnected) ?? throw new InvalidOperationException("The DYMO LabelManager 420P is not connected");
+    var printer = DymoPrinter.Instance.GetPrinters().FirstOrDefault(p => p.Name == DeviceStatus.PrinterName && p.IsConnected) ?? throw new InvalidOperationException($"The {DeviceStatus.PrinterName} is not connected");
     var currentStatus = DeviceStatus.ReadConnected();
     if (currentStatus.PrintBlock is not null) throw new InvalidOperationException(string.Join(" ", currentStatus.Issues));
     var printed = await DymoPrinter.Instance.PrintLabel(label, printer.Name, request.Copies);

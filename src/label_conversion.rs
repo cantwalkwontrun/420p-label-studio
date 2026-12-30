@@ -60,6 +60,13 @@ impl Default for Converter {
     fn default() -> Self { Self { open: false, direction: Direction::ToProject, source: None, output: None, destination_mode: DestinationMode::BesideOriginals, new_folder_name: "Converted labels".into(), recursive: false, preserve_folders: true, recycle_originals: false, remove_empty_folders: false, open_when_finished: false, output_folders: Vec::new(), cancel: None, status: String::new(), details: Vec::new() } }
 }
 impl Converter {
+    fn select_source(&mut self, source: Option<Source>) {
+        self.source = source;
+        self.status.clear();
+        self.details.clear();
+        self.output_folders.clear();
+    }
+
     fn destination(&self) -> Option<Destination> {
         match self.destination_mode {
             DestinationMode::BesideOriginals => Some(Destination::BesideOriginals),
@@ -92,17 +99,17 @@ impl Converter {
                     ui.selectable_value(&mut self.direction, Direction::ToProject, "DYMO → 420P");
                     ui.selectable_value(&mut self.direction, Direction::ToDymo, "420P → DYMO");
                 });
-                if previous != self.direction { self.source = None; self.status.clear(); self.details.clear(); }
+                if previous != self.direction { self.select_source(None); }
                 ui.horizontal(|ui| {
                     if ui.button("Choose file(s)…").clicked() {
                         let dialog = match self.direction {
                             Direction::ToProject => rfd::FileDialog::new().add_filter("DYMO labels", &["dymo", "label"]),
                             Direction::ToDymo => rfd::FileDialog::new().add_filter("420P projects", &["420p"]),
                         };
-                        if let Some(files) = dialog.pick_files() { self.source = Some(Source::Files(files)); }
+                        if let Some(files) = dialog.pick_files() { self.select_source(Some(Source::Files(files))); }
                     }
                     if ui.button("Choose source folder…").clicked()
-                        && let Some(folder) = rfd::FileDialog::new().set_title("Choose the source label folder").pick_folder() { self.source = Some(Source::Folder(folder)); }
+                        && let Some(folder) = rfd::FileDialog::new().set_title("Choose the source label folder").pick_folder() { self.select_source(Some(Source::Folder(folder))); }
                 });
                 match &self.source {
                     Some(Source::Files(files)) => { ui.label(format!("{} selected file(s)", files.len())); }
@@ -258,7 +265,7 @@ fn plan(request: &Request, cancel: &AtomicBool) -> Result<Plan, String> {
             }
         }
     }
-    plan.jobs.sort_by_key(|job| job.relative.to_string_lossy().to_lowercase());
+    plan.jobs.sort_by_cached_key(|job| job.relative.to_string_lossy().to_lowercase());
     Ok(plan)
 }
 
@@ -288,6 +295,32 @@ fn original_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// Keep the pre-conversion path as the only possible recycling destination.
+// A redirected path can point to another file with exactly the same contents.
+struct Original {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Original {
+    fn capture(source: &Path) -> Result<Self, String> {
+        let path = fs::canonicalize(source).map_err(|e| e.to_string())?;
+        let bytes = original_bytes(&path)?;
+        Ok(Self { path, bytes })
+    }
+
+    fn verify(&self, source: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+        if is_link(&meta) || !meta.is_file()
+            || fs::canonicalize(source).map_err(|e| e.to_string())? != self.path
+            || original_bytes(&self.path)? != self.bytes
+        {
+            return Err("Original changed during conversion; kept unchanged.".into());
+        }
+        Ok(())
+    }
+}
+
 fn run_with_cleanup(request: Request, cancel: &AtomicBool, mut notify: impl FnMut(Event), mut convert: impl FnMut(&Path, &Path, Direction) -> Result<(), String>, mut recycle: impl FnMut(&Path, Option<&[u8]>) -> Result<(), String>) {
     let mut summary = Summary::default();
     let plan = match plan(&request, cancel) {
@@ -314,7 +347,7 @@ fn run_with_cleanup(request: Request, cancel: &AtomicBool, mut notify: impl FnMu
             };
             let target = prepare_target(&root, &relative, request.direction.extension())?;
             if fs::symlink_metadata(&target).is_ok() { return Err("Destination already exists; kept unchanged.".into()); }
-            let original = if request.recycle_originals { Some(original_bytes(&job.source)?) } else { None };
+            let original = if request.recycle_originals { Some(Original::capture(&job.source)?) } else { None };
             convert(&job.source, &target, request.direction)?;
             let target_meta = fs::symlink_metadata(&target).map_err(|e| format!("Converted file could not be verified: {e}"))?;
             if is_link(&target_meta) || !target_meta.is_file() || target_meta.len() == 0 { return Err("Converted file is missing, empty or a link; original kept.".into()); }
@@ -322,14 +355,14 @@ fn run_with_cleanup(request: Request, cancel: &AtomicBool, mut notify: impl FnMu
             if !summary.output_folders.contains(display_root) { summary.output_folders.push(display_root.clone()); }
             if let Some(original) = original {
                 let removal = (|| {
-                    if original_bytes(&job.source)? != original { return Err("Original changed during conversion; kept unchanged.".into()); }
-                    let canonical = fs::canonicalize(&job.source).map_err(|e| e.to_string())?;
-                    recycle(&canonical, Some(&original))?;
+                    original.verify(&job.source)?;
+                    recycle(&original.path, Some(&original.bytes))?;
                     summary.recycled += 1;
-                    if let Some(source_root) = &plan.source_root {
-                        let mut parent = canonical.parent();
+                    if request.remove_empty_folders && let Some(source_root) = &plan.source_root {
+                        let mut parent = original.path.parent();
                         while let Some(folder) = parent.filter(|folder| folder.starts_with(source_root)) {
-                            emptied_candidates.insert(folder.to_owned()); if folder == source_root { break; } parent = folder.parent();
+                            if !emptied_candidates.insert(folder.to_owned()) || folder == source_root { break; }
+                            parent = folder.parent();
                         }
                     }
                     Ok::<_, String>(())
@@ -342,6 +375,7 @@ fn run_with_cleanup(request: Request, cancel: &AtomicBool, mut notify: impl FnMu
         summary.processed += 1;
         notify(Event::Progress { processed: summary.processed, total: summary.total });
     }
+    summary.cancelled |= cancel.load(Ordering::Acquire);
     if request.recycle_originals && request.remove_empty_folders && !summary.cancelled {
         let mut folders = emptied_candidates.into_iter().collect::<Vec<_>>(); folders.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for folder in folders {
@@ -377,6 +411,25 @@ mod tests {
         let summary = summary.unwrap(); assert_eq!(summary.converted, 2); assert_eq!(summary.skipped, 0);
         assert_eq!(fs::read(output.join("one.label.420p")).unwrap(), b"first"); assert_eq!(fs::read(output.join("nested/two.420p")).unwrap(), b"second"); assert!(!output.join("excluded.420p").exists());
         assert_eq!(fs::read(nested.join("two.dymo")).unwrap(), b"second"); cleanup(root);
+    }
+    #[test]
+    fn cancellation_during_last_conversion_suppresses_auto_open() {
+        let root = temporary();
+        let output = root.join("output");
+        fs::create_dir(&output).unwrap();
+        fs::write(root.join("a.420p"), "test").unwrap();
+        let request = Request::folder(root.clone(), output, Direction::ToDymo, false);
+        let cancel = AtomicBool::new(false);
+        let mut summary = None;
+        run(request, &cancel, |event| if let Event::Finished(value) = event { summary = Some(value); }, |_, target, _| {
+            fs::write(target, "done").unwrap();
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        });
+        let result = summary.unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.converted, 1);
+        cleanup(root);
     }
     #[test]
     fn reverse_conversion_skips_existing_files_continues_errors_and_can_cancel() {
@@ -482,6 +535,32 @@ mod tests {
         });
         let summary = summary.unwrap(); assert_eq!(summary.converted, 2); assert_eq!(summary.skipped, 1); assert_eq!(summary.recycled, 2); assert_eq!(summary.folders_removed, 1);
         assert_eq!(fs::read(source.join("bad.dymo")).unwrap(), b"bad"); assert_eq!(fs::read(source.join("notes.txt")).unwrap(), b"unrelated"); assert!(!source.join("nested").exists()); cleanup(root);
+    }
+    #[test]
+    fn selecting_or_clearing_a_source_discards_results_but_keeps_preferences() {
+        let mut converter = Converter { open_when_finished: true, ..Default::default() };
+        for next in [Some(Source::Folder("next".into())), None] {
+            converter.status = "Previous result".into();
+            converter.details.push("Previous error".into());
+            converter.output_folders.push("previous".into());
+            let selected = next.is_some();
+            converter.select_source(next);
+            assert_eq!(converter.source.is_some(), selected);
+            assert!(converter.status.is_empty() && converter.details.is_empty());
+            assert!(converter.output_folders.is_empty() && converter.open_when_finished);
+        }
+    }
+    #[test]
+    fn matching_contents_cannot_authorise_recycling_a_different_path() {
+        let root = temporary();
+        let source = root.join("source.dymo");
+        let other = root.join("other.dymo");
+        fs::write(&source, b"same label").unwrap();
+        fs::copy(&source, &other).unwrap();
+        let original = Original::capture(&source).unwrap();
+        assert!(original.verify(&source).is_ok());
+        assert!(original.verify(&other).is_err());
+        cleanup(root);
     }
     #[test]
     fn source_changes_during_conversion_prevent_removal() {

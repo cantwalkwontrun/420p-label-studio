@@ -4,10 +4,11 @@ use crate::{branding, recents, sdk::DeviceStatus};
 use eframe::egui::{Context, ViewportCommand};
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     path::PathBuf,
     ptr::{null, null_mut},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::{
@@ -41,8 +42,30 @@ pub enum Command {
 
 pub struct Tray {
     icon: TrayIcon,
-    displayed: Option<bool>,
+    light: NotificationLight,
     owner: Rc<Owner>,
+}
+
+#[derive(Default)]
+struct NotificationLight {
+    displayed: Option<bool>,
+    retry_at: Option<Instant>,
+}
+
+impl NotificationLight {
+    fn sync(&mut self, desired: Option<bool>, now: Instant, apply: impl FnOnce() -> bool) {
+        if desired == self.displayed {
+            self.retry_at = None;
+        } else if self.retry_at.is_none_or(|when| now >= when) {
+            if apply() {
+                self.displayed = desired;
+                self.retry_at = None;
+            } else {
+                // Explorer can briefly reject changes during a shell restart.
+                self.retry_at = Some(now + Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 // tray-icon dispatches on the thread that created the single notification icon.
@@ -55,7 +78,7 @@ struct Owner {
     hwnd: HWND,
     ctx: Context,
     status: RefCell<Option<(Instant, bool, String)>>,
-    pending: RefCell<Option<Command>>,
+    pending: RefCell<VecDeque<Command>>,
     popup: RefCell<Option<Rc<Popup>>>,
 }
 
@@ -106,38 +129,55 @@ impl Tray {
         Ok(Self {
             icon,
             owner,
-            displayed: None,
+            light: NotificationLight::default(),
         })
     }
 
     pub fn next(&self) -> Option<Command> {
-        self.owner.pending.take()
+        next_command(&self.owner.pending, &self.owner.ctx)
     }
 
     pub fn expire_status(&mut self) {
-        if self
-            .owner
-            .status
-            .borrow()
+        let mut status = self.owner.status.borrow_mut();
+        if status
             .as_ref()
             .is_some_and(|(time, ..)| time.elapsed().as_secs() >= 60)
         {
-            self.set_status(None);
+            status.take();
+        } else if self.light.retry_at.is_none() {
+            return;
         }
+        let connected = status.as_ref().map(|(_, connected, _)| *connected);
+        drop(status);
+        self.sync_light(connected);
     }
 
     pub fn set_status(&mut self, status: Option<&DeviceStatus>) {
-        let connected = status.map(|s| s.connected);
-        if connected != self.displayed
-            && let Ok(icon) = notification_icon(connected)
-            && self.icon.set_icon(Some(icon)).is_ok()
-        {
-            self.displayed = connected;
-        }
         self.owner
             .status
             .replace(status.map(|s| (Instant::now(), s.connected, status_line(s))));
+        self.sync_light(status.map(|s| s.connected));
     }
+
+    fn sync_light(&mut self, connected: Option<bool>) {
+        let now = Instant::now();
+        self.light.sync(connected, now, || {
+            notification_icon(connected).is_ok_and(|icon| self.icon.set_icon(Some(icon)).is_ok())
+        });
+        if let Some(when) = self.light.retry_at {
+            self.owner
+                .ctx
+                .request_repaint_after(when.saturating_duration_since(now));
+        }
+    }
+}
+
+fn next_command(pending: &RefCell<VecDeque<Command>>, ctx: &Context) -> Option<Command> {
+    let command = pending.borrow_mut().pop_front();
+    if !pending.borrow().is_empty() {
+        ctx.request_repaint();
+    }
+    command
 }
 
 fn notification_image(state: Option<bool>, edge: u32) -> Result<image::RgbaImage, String> {
@@ -255,7 +295,7 @@ impl Owner {
             self.ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
             if command != Command::Show {
-                self.pending.replace(Some(command));
+                self.pending.borrow_mut().push_back(command);
             }
             self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             self.ctx
@@ -844,6 +884,31 @@ fn round_popup(dc: HDC, diameter: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_commands_are_serviced_in_order() {
+        let ctx = Context::default();
+        let queue = RefCell::new(VecDeque::from([Command::Refresh, Command::Settings]));
+        assert_eq!(next_command(&queue, &ctx), Some(Command::Refresh));
+        assert_eq!(next_command(&queue, &ctx), Some(Command::Settings));
+        assert_eq!(next_command(&queue, &ctx), None);
+    }
+
+    #[test]
+    fn expired_light_retries_without_rebuilding_on_every_frame() {
+        let mut light = NotificationLight::default();
+        let now = Instant::now();
+        light.sync(Some(true), now, || true);
+        light.sync(None, now, || false);
+        assert_eq!(light.displayed, Some(true));
+        light.sync(None, now, || panic!("premature retry"));
+        light.sync(None, now + Duration::from_secs(2), || true);
+        assert_eq!(light.displayed, None);
+        assert_eq!(light.retry_at, None);
+        light.sync(None, now + Duration::from_secs(3), || {
+            panic!("already clear")
+        });
+    }
 
     #[test]
     fn keeps_recent_paths_even_with_duplicate_names_and_ampersands() {

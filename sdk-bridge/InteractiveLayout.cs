@@ -31,6 +31,13 @@ internal static class InteractiveLayout
     {
         var model = Model(label);
         if (label.GetPreviewLabel() is not { Length: > 0 }) throw new InvalidOperationException("The label cannot be rendered.");
+        return ReadRenderedGeometry(model);
+    }
+
+    internal static IReadOnlyList<LayoutResolved> RenderedGeometry(IDymoLabel label) => ReadRenderedGeometry(Model(label));
+
+    private static IReadOnlyList<LayoutResolved> ReadRenderedGeometry(ILabel<ILayoutManager> model)
+    {
         var bounds = model.LayoutBounds;
         if (!float.IsFinite(bounds.Size.Width) || !float.IsFinite(bounds.Size.Height) || bounds.Size.Width <= 0 || bounds.Size.Height <= 0)
             throw new InvalidOperationException("The SDK did not provide valid label bounds.");
@@ -69,7 +76,8 @@ internal static class InteractiveLayout
         var byName = objects.ToDictionary(o => o.Name, StringComparer.OrdinalIgnoreCase);
         if (byName.Count != objects.Count || edits.Select(e => e.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != edits.Count)
             throw new InvalidOperationException("Object names must be unique.");
-        if (!edits.Select(e => e.Layer).Order().SequenceEqual(Enumerable.Range(0, edits.Count)))
+        var ordered = edits.OrderBy(e => e.Layer).ToArray();
+        if (!ordered.Select(e => e.Layer).SequenceEqual(Enumerable.Range(0, edits.Count)))
             throw new InvalidOperationException("Layer indices must be contiguous and unique.");
         var initial = model.LayoutBounds;
         var initialHeight = initial.Size.Height * Conversion;
@@ -111,14 +119,13 @@ internal static class InteractiveLayout
                 new DYMOPoint(initial.Location.X + (float)(edit.Xmm / Conversion), initial.Location.Y + (float)(edit.Ymm / Conversion)),
                 new DYMOSize((float)(edit.WidthMm / Conversion), (float)(edit.HeightMm / Conversion)));
         }
-        foreach (var edit in edits.OrderBy(e => e.Layer)) manager.BringToFront(byName[edit.Name]);
+        foreach (var edit in ordered) manager.BringToFront(byName[edit.Name]);
         if (label.GetPreviewLabel() is not { Length: > 0 } || !manager.IsValidRender)
             throw new InvalidOperationException("The requested layout could not be rendered.");
-        if (!manager.LabelObjects.Select(o => o.Name).SequenceEqual(edits.OrderBy(e => e.Layer).Select(e => e.Name), StringComparer.OrdinalIgnoreCase))
+        // Validate the exact render whose bounds we are returning.
+        var actual = ReadRenderedGeometry(model);
+        if (!actual.Select(o => o.Name).SequenceEqual(ordered.Select(e => e.Name), StringComparer.OrdinalIgnoreCase))
             throw new InvalidOperationException("DYMO did not preserve the requested layer order.");
-        var actual = Snapshot(label);
-        if (!actual.Select(o => o.Name).SequenceEqual(edits.OrderBy(e => e.Layer).Select(e => e.Name), StringComparer.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The SDK changed the requested layer order during the final render.");
         var resolvedByName = actual.ToDictionary(o => o.Name, StringComparer.OrdinalIgnoreCase);
         foreach (var obj in actual)
         {
